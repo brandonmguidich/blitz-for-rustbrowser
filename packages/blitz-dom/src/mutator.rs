@@ -1434,6 +1434,7 @@ impl<'doc> DocumentMutator<'doc> {
         // Like browsers, fetch a stylesheet whose media doesn't match, but don't block
         // rendering on it
         if is_in_head
+            && self.doc.stylesheets_block_rendering
             && !self.doc.net_provider.is_noop()
             && media_attr
                 .as_deref()

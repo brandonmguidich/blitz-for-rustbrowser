@@ -437,6 +437,9 @@ pub struct BaseDocument {
     // Tracks in-flight "critical" resources (e.g. stylesheets linked from the `<head>`),
     // keyed by request id
     pub(crate) pending_critical_resources: HashSet<usize>,
+    /// Whether stylesheets linked from the `<head>` from now on block rendering (see
+    /// [`BaseDocument::set_stylesheets_block_rendering`]).
+    pub(crate) stylesheets_block_rendering: bool,
 
     // Service providers
     /// Network provider. Can be used to fetch assets.
@@ -615,6 +618,7 @@ impl BaseDocument {
             pending_images: HashMap::new(),
             pending_style_image_nodes: Vec::new(),
             pending_critical_resources: HashSet::new(),
+            stylesheets_block_rendering: true,
             controls_to_form: HashMap::new(),
             net_provider,
             navigation_provider,
@@ -1747,6 +1751,17 @@ impl BaseDocument {
             DocumentEvent::ResourceLoad(resource) => self.load_resource(resource),
             DocumentEvent::NavigateIframe { node_id, url } => self.navigate_iframe(node_id, url),
         }
+    }
+
+    /// Set whether `<link rel=stylesheet>`s in the `<head>` that start loading from now on
+    /// block rendering until they arrive (on by default).
+    ///
+    /// Only stylesheets the parser inserts are render-blocking (HTML's "implicitly
+    /// potentially render-blocking"); one a script adds, or one inserted with `innerHTML`,
+    /// is not. A host that runs scripts turns this on while its parser runs and off
+    /// otherwise, so a stylesheet a script adds late doesn't blank the page while it loads.
+    pub fn set_stylesheets_block_rendering(&mut self, block: bool) {
+        self.stylesheets_block_rendering = block;
     }
 
     /// Whether the Document has pending requests for "critical" resources (that should block rendering)

@@ -3,7 +3,11 @@ use selectors::context::QuirksMode;
 use std::sync::atomic::Ordering as Ao;
 use std::{
     io::Cursor,
-    sync::{Arc, atomic::AtomicUsize, mpsc::Sender},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize},
+        mpsc::Sender,
+    },
 };
 use style::{
     font_face::{FontFaceSourceFormat, FontFaceSourceFormatKeyword, FontStyleRange, Source},
@@ -75,6 +79,27 @@ pub(crate) struct ResourceHandler<T: Send + Sync + 'static> {
     tx: Sender<DocumentEvent>,
     shell_provider: Arc<dyn ShellProvider>,
     data: T,
+    /// Whether `respond` ran; see the `Drop` impl.
+    responded: AtomicBool,
+}
+
+/// A provider drops the handler without calling it when the fetch fails (a network error,
+/// an HTTP error status). Report that as a failed load, or a render-blocking stylesheet
+/// would stay pending and the document would never paint.
+impl<T: Send + Sync + 'static> Drop for ResourceHandler<T> {
+    fn drop(&mut self) {
+        if !self.responded.load(Ao::Relaxed) {
+            let _ = self
+                .tx
+                .send(DocumentEvent::ResourceLoad(ResourceLoadResponse {
+                    request_id: self.request_id,
+                    node_id: self.node_id,
+                    resolved_url: None,
+                    result: Err(String::from("fetch failed")),
+                }));
+            self.shell_provider.request_redraw();
+        }
+    }
 }
 
 impl<T: Send + Sync + 'static> ResourceHandler<T> {
@@ -93,6 +118,7 @@ impl<T: Send + Sync + 'static> ResourceHandler<T> {
             tx,
             shell_provider,
             data,
+            responded: AtomicBool::new(false),
         }
     }
 
@@ -114,6 +140,7 @@ impl<T: Send + Sync + 'static> ResourceHandler<T> {
     }
 
     fn respond(&self, resolved_url: String, result: Result<Resource, String>) {
+        self.responded.store(true, Ao::Relaxed);
         let response = ResourceLoadResponse {
             request_id: self.request_id,
             node_id: self.node_id,

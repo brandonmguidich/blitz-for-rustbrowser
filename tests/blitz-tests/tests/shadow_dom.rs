@@ -311,3 +311,88 @@ fn black_is_the_default_colour() {
     let doc = layout_doc(r#"<body><p id="p">x</p></body>"#);
     assert_eq!(color(&doc, "p"), AbsoluteColor::srgb_legacy(0, 0, 0, 1.0));
 }
+
+#[test]
+fn cssom_changes_to_a_shadow_trees_sheet_restyle_that_tree() {
+    let mut doc = layout_doc(
+        r#"<div id="host">
+            <template shadowrootmode="open"><style id="sheet"></style><p id="inner">x</p></template>
+        </div>"#,
+    );
+    let style = find(&doc, "sheet");
+    assert!(
+        doc.node_has_stylesheet(style),
+        "a shadow tree's sheet is visible to the CSSOM"
+    );
+    doc.stylesheet_insert_rule(style, &[], "p { color: rgb(0, 128, 0) }", 0)
+        .unwrap();
+    doc.resolve(0.0);
+    assert_eq!(color(&doc, "inner"), GREEN());
+    assert_eq!(
+        doc.shadow_stylesheet_owner_nodes(doc.shadow_root_of(find(&doc, "host")).unwrap()),
+        vec![style]
+    );
+}
+
+#[test]
+fn an_adopted_sheet_is_shared_by_every_root_and_its_changes_reach_them_all() {
+    let mut doc = layout_doc(
+        r#"<div id="h1"><template shadowrootmode="open"><p id="p1">x</p></template></div>
+           <div id="h2"><template shadowrootmode="open"><p id="p2">x</p></template></div>
+           <p id="outside">x</p>"#,
+    );
+    let roots = [
+        doc.shadow_root_of(find(&doc, "h1")).unwrap(),
+        doc.shadow_root_of(find(&doc, "h2")).unwrap(),
+    ];
+    let owner = doc
+        .mutate()
+        .create_element(qual_name!("style", html), vec![]);
+    let sheet = doc.make_stylesheet(
+        "p { color: rgb(255, 0, 0) }",
+        style::stylesheets::Origin::Author,
+    );
+    doc.set_constructed_stylesheet(owner, sheet);
+    for root in roots {
+        doc.set_adopted_stylesheets(Some(root), &[owner]);
+    }
+    doc.resolve(0.0);
+    assert_eq!(color(&doc, "p1"), RED());
+    assert_eq!(color(&doc, "p2"), RED());
+    assert_eq!(
+        color(&doc, "outside"),
+        BLACK(),
+        "not adopted by the document"
+    );
+
+    // `replaceSync`, then a CSSOM edit: both reach every adopter.
+    let sheet = doc.make_stylesheet(
+        "p { color: rgb(0, 0, 0) }",
+        style::stylesheets::Origin::Author,
+    );
+    doc.set_constructed_stylesheet(owner, sheet);
+    doc.stylesheet_insert_rule(owner, &[], "p { color: rgb(0, 128, 0) }", 1)
+        .unwrap();
+    doc.resolve(0.0);
+    assert_eq!(color(&doc, "p1"), GREEN());
+    assert_eq!(color(&doc, "p2"), GREEN());
+
+    doc.set_adopted_stylesheets(Some(roots[0]), &[]);
+    doc.set_adopted_stylesheets(None, &[owner]);
+    doc.resolve(0.0);
+    assert_eq!(
+        color(&doc, "p1"),
+        BLACK(),
+        "no longer adopted by the first root"
+    );
+    assert_eq!(
+        color(&doc, "outside"),
+        GREEN(),
+        "now adopted by the document"
+    );
+}
+
+#[allow(non_snake_case)]
+fn BLACK() -> AbsoluteColor {
+    AbsoluteColor::srgb_legacy(0, 0, 0, 1.0)
+}

@@ -261,7 +261,9 @@ impl BaseDocument {
                 std::ops::Bound::Unbounded,
             ))
             .next()
-            .map(|(_, sheet)| sheet.clone());
+            .map(|(_, sheet)| sheet.clone())
+            // Adopted sheets come after all of the tree's own.
+            .or_else(|| data.adopted.first().map(|(_, sheet)| sheet.clone()));
         match next {
             Some(next) => set.insert_stylesheet_before(device, custom_media, sheet, next, &guard),
             None => set.append_stylesheet(device, custom_media, sheet, &guard),

@@ -917,6 +917,7 @@ impl PrintTree for TaffyDebugTree<'_> {
             // NodeData::Doctype { .. } => return "DOCTYPE",
             NodeData::Text { .. } => node.node_debug_str().leak(),
             NodeData::Comment { .. } => "COMMENT",
+            NodeData::ShadowRoot(_) => "SHADOW ROOT",
             NodeData::AnonymousBlock(_) => "ANONYMOUS BLOCK",
             NodeData::Element(_) => {
                 let style = node.layout_style();

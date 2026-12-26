@@ -202,7 +202,8 @@ impl LayoutPassState<'_> {
         let root_parent = root.is_anonymous().then_some(root.parent).flatten();
 
         let mut flags = StyleFlags::empty();
-        let mut current = self.nodes[box_id].parent;
+        // The flat tree: spans of a shadow tree reach up through slots and hosts.
+        let mut current = self.nodes[box_id].flat_parent();
         while let Some(id) = current {
             if id == root_id || Some(id) == root_parent {
                 return flags;
@@ -222,7 +223,7 @@ impl LayoutPassState<'_> {
                     }
                 }
             }
-            current = ancestor.parent;
+            current = ancestor.flat_parent();
         }
         StyleFlags::empty()
     }

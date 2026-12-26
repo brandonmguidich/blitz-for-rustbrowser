@@ -5,6 +5,7 @@ use style::computed_values::list_style_type::T as ListStyleType;
 use style::{
     computed_values::list_style_position::T as ListStylePosition, counter_style::CounterStyle,
 };
+use thin_vec::ThinVec;
 
 use crate::{
     BaseDocument,
@@ -20,7 +21,7 @@ pub(super) fn collect_list_item_children(
     reversed: bool,
     node_id: NodeId,
 ) {
-    let mut children = doc.nodes[node_id].children.clone();
+    let mut children = ThinVec::from(doc.nodes[node_id].flat_children());
     if reversed {
         children.reverse();
     }

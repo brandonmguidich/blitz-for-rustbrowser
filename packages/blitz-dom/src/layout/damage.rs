@@ -4,6 +4,7 @@ use markup5ever::local_name;
 
 use crate::net::ResourceHandler;
 use crate::node::{Node, NodeFlags};
+use crate::traversal::FlatChildren;
 use crate::tree::NodeTree;
 use crate::{
     BaseDocument, net::ImageHandler, node::ImageResourceData, node::Status, util::ImageLayerKind,
@@ -76,7 +77,9 @@ impl BaseDocument {
         }
 
         let mut damage_from_children = RestyleDamage::empty();
-        let children = std::mem::take(&mut self.nodes[node_id].children);
+        // Damage travels over the flat tree, which is what boxes are built from.
+        let list = FlatChildren::of(&self.nodes, node_id);
+        let children = list.take(&mut self.nodes);
         for child in children.iter() {
             damage_from_children |= self.propagate_damage_flags(*child);
         }
@@ -102,7 +105,7 @@ impl BaseDocument {
         damage |= damage_from_children;
 
         // Put children back
-        self.nodes[node_id].children = children;
+        list.restore(&mut self.nodes, children);
 
         if damage.contains(CONSTRUCT_BOX) {
             damage.insert(RestyleDamage::RELAYOUT);
@@ -287,8 +290,8 @@ impl BaseDocument {
     /// on all nodes which may carry them, using the `damaged_descendants`
     /// flags to skip clean subtrees (mirroring `propagate_damage_flags`).
     ///
-    /// Every node is visited exactly once: DOM nodes through their parent's
-    /// `children`, pseudo-elements through their owner's `before`/`after`,
+    /// Every node is visited exactly once: DOM nodes through their flat-tree
+    /// parent's children ([`Node::flat_children`]), pseudo-elements through their owner's `before`/`after`,
     /// anonymous boxes through their owner's `anonymous_blocks`. An anonymous
     /// box's `children` are DOM nodes already reached through its owner, so
     /// they are not recursed into.
@@ -304,16 +307,19 @@ impl BaseDocument {
             return;
         }
         let anonymous_blocks = std::mem::take(&mut node.anonymous_blocks);
-        let children = std::mem::take(&mut node.children);
         let (before, after) = (node.before(), node.after());
 
         for anon_id in anonymous_blocks.iter() {
             self.clear_damage_and_dirty_flags(*anon_id);
         }
         if !is_anonymous {
+            // The flat tree, like `propagate_damage_flags`.
+            let list = FlatChildren::of(&self.nodes, node_id);
+            let children = list.take(&mut self.nodes);
             for child in children.iter() {
                 self.clear_damage_and_dirty_flags(*child);
             }
+            list.restore(&mut self.nodes, children);
         }
         if let Some(before_id) = before {
             self.clear_damage_and_dirty_flags(before_id);
@@ -324,7 +330,6 @@ impl BaseDocument {
 
         let node = &mut self.nodes[node_id];
         node.anonymous_blocks = anonymous_blocks;
-        node.children = children;
         node.clear_damage_mut();
         node.unset_damaged_descendants();
         node.unset_dirty_descendants();

@@ -127,6 +127,8 @@ impl Node {
         match &self.data {
             NodeData::Document(_) => {}
             NodeData::Comment { .. } => {}
+            // Like a document fragment: only its children are written.
+            NodeData::ShadowRoot(_) => {}
             NodeData::AnonymousBlock(_) => {}
             // NodeData::Doctype { name, .. } => write!(s, "DOCTYPE {name}"),
             NodeData::Text(data) => {

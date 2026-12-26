@@ -39,7 +39,7 @@ use taffy::{Cache, prelude::Layout};
 use thin_vec::ThinVec;
 
 use super::stylo_data::{ComputedStyleRef, StyloData};
-use super::{Attribute, DocumentData, ElementData, LayoutData};
+use super::{Attribute, DocumentData, ElementData, LayoutData, ShadowRootData};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DisplayOuter {
@@ -93,6 +93,9 @@ pub struct Node {
     pub parent: Option<NodeId>,
     // What are our children?
     pub children: ThinVec<NodeId>,
+    /// The `<slot>` this node is assigned to, when its parent is a shadow host and a slot
+    /// in the host's shadow tree takes it (see [`Node::flat_parent`]).
+    pub assigned_slot: Option<NodeId>,
     /// Where this node was last found in its parent's `children`. A hint, checked before
     /// use (see [`Node::child_index`]), so it is never wrong, only stale.
     child_index_hint: AtomicUsize,
@@ -411,6 +414,7 @@ impl Node {
             id,
             parent: None,
             children: ThinVec::new(),
+            assigned_slot: None,
             child_index_hint: AtomicUsize::new(0),
             layout_parent: Cell::new(None),
             oof_containing_block: Cell::new(None),
@@ -513,7 +517,7 @@ impl Node {
             DisplayOutside::Block => true,
             _ => {
                 if display.inside() == DisplayInside::Flow {
-                    self.children
+                    self.flat_children()
                         .iter()
                         .copied()
                         .any(|child_id| self.tree()[child_id].is_or_contains_block())
@@ -544,7 +548,7 @@ impl Node {
             return false;
         }
         let white_space_collapse = self
-            .parent
+            .flat_parent()
             .and_then(|parent_id| self.with(parent_id).primary_styles())
             .map(|style| style.clone_white_space_collapse());
         match white_space_collapse {
@@ -595,8 +599,12 @@ impl Node {
     /// Marks all ancestors of this node as having dirty descendants.
     /// This propagates the dirty flag up the tree so that the style traversal
     /// knows to visit the subtree containing this node.
+    ///
+    /// The walk follows the flat tree ([`Node::flat_parent`]), which is the tree the
+    /// style traversal visits: from a shadow tree up through its host, and from a
+    /// slotted node through its slot.
     pub fn mark_ancestors_dirty(&self) {
-        let mut current_id = self.parent;
+        let mut current_id = self.flat_parent();
         while let Some(parent_id) = current_id {
             let parent = &self.tree()[parent_id];
             // If this ancestor already has dirty_descendants set, we can stop
@@ -606,7 +614,7 @@ impl Node {
                     break;
                 }
             }
-            current_id = parent.parent;
+            current_id = parent.flat_parent();
         }
     }
 
@@ -635,7 +643,8 @@ impl Node {
                 return;
             }
         }
-        let mut current_id = self.parent;
+        // Damage is propagated over the flat tree, like styles (see `mark_ancestors_dirty`).
+        let mut current_id = self.flat_parent();
         while let Some(parent_id) = current_id {
             let parent = &self.tree()[parent_id];
             // If this ancestor already has damaged_descendants set, we can stop
@@ -645,7 +654,7 @@ impl Node {
                     break;
                 }
             }
-            current_id = parent.parent;
+            current_id = parent.flat_parent();
         }
     }
 
@@ -843,6 +852,7 @@ pub enum NodeKind {
     AnonymousBlock,
     Text,
     Comment,
+    ShadowRoot,
 }
 
 /// The different kinds of nodes in the DOM.
@@ -865,6 +875,9 @@ pub enum NodeData {
         /// The textual content of the comment
         contents: String,
     },
+
+    /// A shadow root: the root of a shadow tree attached to an element (its host).
+    ShadowRoot(Box<ShadowRootData>),
     // /// A `DOCTYPE` with name, public id, and system id. See
     // /// [document type declaration on wikipedia][https://en.wikipedia.org/wiki/Document_type_declaration]
     // Doctype { name: String, public_id: String, system_id: String },
@@ -917,6 +930,7 @@ impl NodeData {
             NodeData::AnonymousBlock(_) => NodeKind::AnonymousBlock,
             NodeData::Text(_) => NodeKind::Text,
             NodeData::Comment { .. } => NodeKind::Comment,
+            NodeData::ShadowRoot(_) => NodeKind::ShadowRoot,
         }
     }
 }
@@ -965,6 +979,84 @@ impl Node {
     #[track_caller]
     pub fn with(&self, id: NodeId) -> &Node {
         self.tree().get(id).unwrap()
+    }
+
+    /// The data of this node, if it is a shadow root.
+    pub fn shadow_root_data(&self) -> Option<&ShadowRootData> {
+        match &self.data {
+            NodeData::ShadowRoot(data) => Some(data),
+            _ => None,
+        }
+    }
+
+    /// Mutable access to the data of this node, if it is a shadow root.
+    pub fn shadow_root_data_mut(&mut self) -> Option<&mut ShadowRootData> {
+        match &mut self.data {
+            NodeData::ShadowRoot(data) => Some(data),
+            _ => None,
+        }
+    }
+
+    /// Whether this node is a shadow root.
+    pub fn is_shadow_root(&self) -> bool {
+        matches!(self.data, NodeData::ShadowRoot(_))
+    }
+
+    /// The shadow root attached to this element, if it is a shadow host.
+    pub fn shadow_root(&self) -> Option<NodeId> {
+        self.element_data()?.shadow_root
+    }
+
+    /// The root of the tree this node is in, if that root is a shadow root: the
+    /// "containing shadow root". `None` for nodes in the document tree and in
+    /// disconnected trees.
+    pub fn containing_shadow_root(&self) -> Option<NodeId> {
+        let mut node = self;
+        while let Some(parent_id) = node.parent {
+            node = self.with(parent_id);
+        }
+        node.is_shadow_root().then_some(node.id)
+    }
+
+    /// This node's children in the flat tree, which is what is styled, laid out and
+    /// painted: a shadow host's are its shadow root's children, a `<slot>`'s are the nodes
+    /// assigned to it (or its own children when none are), and anyone else's are its
+    /// own children.
+    ///
+    /// Slot assignment is kept current by the mutator, so this is a plain slice lookup.
+    #[inline]
+    pub fn flat_children(&self) -> &[NodeId] {
+        if let Some(element) = self.element_data() {
+            if let Some(root_id) = element.shadow_root {
+                return &self.with(root_id).children;
+            }
+            if !element.assigned_nodes.is_empty() {
+                return &element.assigned_nodes;
+            }
+        }
+        &self.children
+    }
+
+    /// This node's parent in the flat tree: the slot it is assigned to, the host for a
+    /// shadow root's children (and for the shadow root itself), or else its parent.
+    /// `None` for a host's children that no slot takes, which aren't rendered.
+    #[inline]
+    pub fn flat_parent(&self) -> Option<NodeId> {
+        if let Some(slot_id) = self.assigned_slot {
+            return Some(slot_id);
+        }
+        if let NodeData::ShadowRoot(data) = &self.data {
+            return Some(data.host);
+        }
+        let parent = self.with(self.parent?);
+        match &parent.data {
+            NodeData::ShadowRoot(data) => Some(data.host),
+            // Anonymous boxes and pseudo-elements of a host hang off the host directly.
+            NodeData::Element(element) if element.shadow_root.is_some() && !self.is_anonymous() => {
+                None
+            }
+            _ => Some(parent.id),
+        }
     }
 
     pub fn print_tree(&self, level: usize) {
@@ -1102,6 +1194,7 @@ impl Node {
                 )
             }
             NodeData::Comment { .. } => write!(s, "COMMENT"),
+            NodeData::ShadowRoot(_) => write!(s, "SHADOW ROOT"),
             NodeData::AnonymousBlock(_) => write!(s, "AnonymousBlock"),
             NodeData::Element(data) => {
                 let name = &data.name;
@@ -1987,7 +2080,7 @@ mod test {
     #[test]
     fn child_index_survives_insertions_and_removals() {
         let mut doc = BaseDocument::new(DocumentConfig::default());
-        let mut element = |doc: &mut BaseDocument, name| {
+        let element = |doc: &mut BaseDocument, name| {
             doc.create_node(NodeData::Element(Box::new(ElementData::new(name, vec![]))))
         };
         let parent = element(&mut doc, qual_name!("div"));

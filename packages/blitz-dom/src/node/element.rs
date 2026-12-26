@@ -78,6 +78,14 @@ pub struct ElementData {
 
     /// The element's template contents (\<template\> elements only)
     pub template_contents: Option<NodeId>,
+
+    /// The shadow root attached to this element, if it is a shadow host.
+    pub shadow_root: Option<NodeId>,
+
+    /// The nodes assigned to this element (`<slot>` elements in a shadow tree only), in
+    /// tree order. Empty when nothing is assigned, in which case the slot renders its own
+    /// children (its fallback content).
+    pub assigned_nodes: ThinVec<NodeId>,
     // /// Whether the node is a [HTML integration point] (https://html.spec.whatwg.org/multipage/#html-integration-point)
     // pub mathml_annotation_xml_integration_point: bool,
 
@@ -284,6 +292,8 @@ impl std::fmt::Debug for ElementData {
             .field("inline_layout_data", &self.inline_layout_data)
             .field("list_item_data", &self.list_item_data)
             .field("template_contents", &self.template_contents)
+            .field("shadow_root", &self.shadow_root)
+            .field("assigned_nodes", &self.assigned_nodes)
             .field("element_state", &self.element_state)
             .field("display_constructed_as", &self.display_constructed_as)
             .finish_non_exhaustive()
@@ -309,6 +319,10 @@ impl Clone for ElementData {
             inline_layout_data: self.inline_layout_data.clone(),
             list_item_data: self.list_item_data.clone(),
             template_contents: self.template_contents,
+            // A clone is a new element: it hosts no shadow root and has no slottables
+            // until it is attached (or assigned) itself.
+            shadow_root: None,
+            assigned_nodes: ThinVec::new(),
 
             // Runtime state: reset to defaults.
             stylo_element_data: Default::default(),
@@ -415,6 +429,8 @@ impl ElementData {
             list_item_data: None,
             special_data: SpecialElementData::None,
             template_contents: None,
+            shadow_root: None,
+            assigned_nodes: ThinVec::new(),
             background_images: ThinVec::new(),
             mask_images: ThinVec::new(),
 

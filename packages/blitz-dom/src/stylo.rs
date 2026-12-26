@@ -63,6 +63,9 @@ impl crate::document::BaseDocument {
     pub fn resolve_stylist(&mut self, now: f64) {
         style::thread_state::enter(ThreadState::LAYOUT);
 
+        // Shadow trees' slots and stylesheets first: both decide what is styled below.
+        self.flush_shadow_styles();
+
         let guard = &self.guard;
         let guards = StylesheetGuards {
             author: &guard.read(),
@@ -273,14 +276,19 @@ impl<'a> TShadowRoot for BlitzNode<'a> {
     }
 
     fn host(&self) -> <Self::ConcreteNode as TNode>::ConcreteElement {
-        todo!("Shadow roots not implemented")
+        let data = self
+            .shadow_root_data()
+            .expect("TShadowRoot is only implemented for shadow root nodes");
+        self.with(data.host)
     }
 
     fn style_data<'b>(&self) -> Option<&'b style::stylist::CascadeData>
     where
         Self: 'b,
     {
-        todo!("Shadow roots not implemented")
+        // Built from the shadow tree's own stylesheets by `flush_shadow_styles`.
+        let data = self.shadow_root_data()?;
+        Some(&*data.author_styles.data)
     }
 }
 
@@ -311,9 +319,13 @@ impl<'a> TNode for BlitzNode<'a> {
     }
 
     fn owner_doc(&self) -> Self::ConcreteDocument {
-        // Walk up the (layout-)parent chain to the root Document node.
+        // Walk up the parent chain to the root Document node, through the hosts of
+        // shadow roots (whose own parent is `None`).
         let mut node = *self;
-        while let Some(parent_id) = node.parent {
+        while let Some(parent_id) = node
+            .parent
+            .or_else(|| node.shadow_root_data().map(|data| data.host))
+        {
             node = node.with(parent_id);
         }
         node
@@ -328,7 +340,8 @@ impl<'a> TNode for BlitzNode<'a> {
     //
     // For the sake of this demo, we're just going to return the parent node ann
     fn traversal_parent(&self) -> Option<Self::ConcreteElement> {
-        self.parent_node().and_then(|node| node.as_element())
+        // The flat tree: styles inherit through slots and from hosts into shadow trees.
+        self.flat_parent().and_then(|id| self.with(id).as_element())
     }
 
     fn opaque(&self) -> OpaqueNode {
@@ -354,8 +367,7 @@ impl<'a> TNode for BlitzNode<'a> {
     }
 
     fn as_shadow_root(&self) -> Option<Self::ConcreteShadowRoot> {
-        // TODO: implement shadow DOM
-        None
+        self.is_shadow_root().then_some(self)
     }
 }
 
@@ -376,15 +388,22 @@ impl selectors::Element for BlitzNode<'_> {
     }
 
     fn parent_element(&self) -> Option<Self> {
-        TElement::traversal_parent(self)
+        // Selectors match within one tree: the parent of a shadow tree's top elements is
+        // the shadow root, which isn't an element (`:host` reaches the host instead).
+        self.parent_node().and_then(|node| node.as_element())
     }
 
     fn parent_node_is_shadow_root(&self) -> bool {
-        false
+        self.parent_node().is_some_and(|node| node.is_shadow_root())
     }
 
     fn containing_shadow_host(&self) -> Option<Self> {
-        None
+        let root_id = self.containing_shadow_root()?;
+        Some(self.with(self.with(root_id).shadow_root_data()?.host))
+    }
+
+    fn assigned_slot(&self) -> Option<Self> {
+        self.assigned_slot.map(|id| self.with(id))
     }
 
     fn is_pseudo_element(&self) -> bool {
@@ -550,7 +569,7 @@ impl selectors::Element for BlitzNode<'_> {
     }
 
     fn is_html_slot_element(&self) -> bool {
-        false
+        self.is_slot_element()
     }
 
     fn has_id(
@@ -599,9 +618,10 @@ impl selectors::Element for BlitzNode<'_> {
     }
 
     fn is_root(&self) -> bool {
+        // The document element: a shadow tree's top elements have no parent's parent
+        // either, but they aren't `:root`.
         self.parent_node()
-            .and_then(|parent| parent.parent_node())
-            .is_none()
+            .is_some_and(|parent| matches!(parent.data, NodeData::Document(_)))
     }
 
     fn has_custom_state(
@@ -630,11 +650,17 @@ impl<'a> TElement for BlitzNode<'a> {
         _opaque_host: OpaqueElement,
         _sheet_index: usize,
     ) -> Option<ImplicitScopeRoot> {
-        // We cannot currently implement this as we are using the NodeId as the OpaqueElement,
-        // and need a reference to the Slab to convert it back into an Element
-        //
-        // Luckily it is only needed for shadow dom.
-        todo!();
+        // Only prelude-less `@scope` rules in shadow-tree stylesheets ask for this. We
+        // can't answer: the OpaqueElement is the NodeId, and this associated function has
+        // no tree to turn it back into an element. `None` makes such rules not match,
+        // instead of panicking.
+        None
+    }
+
+    fn inheritance_parent(&self) -> Option<Self> {
+        // Inherit along the flat tree: from the host into its shadow tree, and from the
+        // slot into slotted nodes (Stylo's default is the DOM parent element).
+        TElement::traversal_parent(self)
     }
 
     fn traversal_children(&self) -> style::dom::LayoutIterator<Self::TraversalChildrenIterator> {
@@ -823,11 +849,11 @@ impl<'a> TElement for BlitzNode<'a> {
     }
 
     fn shadow_root(&self) -> Option<<Self::ConcreteNode as TNode>::ConcreteShadowRoot> {
-        None
+        Node::shadow_root(self).map(|id| self.with(id))
     }
 
     fn containing_shadow(&self) -> Option<<Self::ConcreteNode as TNode>::ConcreteShadowRoot> {
-        None
+        self.containing_shadow_root().map(|id| self.with(id))
     }
 
     fn get_attr(&self, attr: &style::LocalName, ns: &style::Namespace) -> Option<String> {
@@ -1277,7 +1303,8 @@ impl<'a> Iterator for Traverser<'a> {
     type Item = BlitzNode<'a>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        let node_id = self.parent.children.get(self.child_index)?;
+        // Stylo styles the flat tree (see `Node::flat_children`).
+        let node_id = self.parent.flat_children().get(self.child_index)?;
         let node = self.parent.with(*node_id);
 
         self.child_index += 1;

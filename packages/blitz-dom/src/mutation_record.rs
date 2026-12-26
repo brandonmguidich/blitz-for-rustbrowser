@@ -76,6 +76,55 @@ impl BaseDocument {
             .unwrap_or_default()
     }
 
+    /// How many records are waiting, so a host can later merge the ones one of its
+    /// operations made (see [`BaseDocument::merge_removals_since`]).
+    pub fn mutation_record_count(&self) -> usize {
+        self.mutation_records.as_ref().map_or(0, Vec::len)
+    }
+
+    /// Merge the records from `start` on that remove consecutive children of one parent
+    /// into one record per run, as the DOM reports a single operation that removes all
+    /// children (`textContent = ""`, `replaceChildren()`): one `childList` record whose
+    /// `removedNodes` lists them all, instead of one record per child.
+    pub fn merge_removals_since(&mut self, start: usize) {
+        let Some(records) = self.mutation_records.as_mut() else {
+            return;
+        };
+        if start >= records.len() {
+            return;
+        }
+        let mut merged: Vec<MutationRecord> = Vec::with_capacity(1);
+        for record in records.drain(start..) {
+            if let (
+                Some(MutationRecord::ChildList {
+                    target: last_target,
+                    added: last_added,
+                    removed: last_removed,
+                    next_sibling: last_next,
+                    ..
+                }),
+                MutationRecord::ChildList {
+                    target,
+                    added,
+                    removed,
+                    next_sibling,
+                    ..
+                },
+            ) = (merged.last_mut(), &record)
+                && last_added.is_empty()
+                && added.is_empty()
+                && *last_target == *target
+                && *last_next == removed.first().copied()
+            {
+                last_removed.extend_from_slice(removed);
+                *last_next = *next_sibling;
+                continue;
+            }
+            merged.push(record);
+        }
+        records.extend(merged);
+    }
+
     /// Append a record if recording is on.
     pub(crate) fn record_mutation(&mut self, record: impl FnOnce(&Self) -> MutationRecord) {
         if self.mutation_records.is_some() {
@@ -121,6 +170,40 @@ mod tests {
 
     fn name(local: &str) -> QualName {
         QualName::new(None, ns!(), local.into())
+    }
+
+    #[test]
+    fn removals_of_consecutive_children_merge() {
+        let mut doc = BaseDocument::new(DocumentConfig::default());
+        let (parent, kids) = {
+            let mut m = doc.mutate();
+            let parent = m.create_element(name("div"), Vec::new());
+            let kids: Vec<_> = (0..3)
+                .map(|_| m.create_element(name("p"), Vec::new()))
+                .collect();
+            m.append_children(parent, &kids);
+            (parent, kids)
+        };
+        doc.set_record_mutations(true);
+        let start = doc.mutation_record_count();
+        {
+            let mut m = doc.mutate();
+            for &kid in &kids {
+                m.remove_node(kid);
+            }
+        }
+        assert_eq!(doc.mutation_record_count(), 3);
+        doc.merge_removals_since(start);
+        assert_eq!(
+            doc.take_mutation_records(),
+            vec![MutationRecord::ChildList {
+                target: parent,
+                added: Vec::new(),
+                removed: kids,
+                previous_sibling: None,
+                next_sibling: None,
+            }]
+        );
     }
 
     #[test]

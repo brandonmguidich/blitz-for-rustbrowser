@@ -12,6 +12,7 @@ pub(crate) mod event;
 pub(crate) mod hyperlink;
 pub(crate) mod node;
 pub(crate) mod selection;
+pub(crate) mod shadow;
 pub(crate) mod style;
 pub(crate) mod stylesheet;
 
@@ -75,8 +76,7 @@ pub(crate) fn node_wrapper(ctx: &DomCtx, node_id: NodeId, context: &mut Context)
         let node_data = doc.get_node(node_id).map(|node| &node.data);
         let proto = match node_data {
             Some(NodeData::Document(_)) => protos.document.clone(),
-            // Shadow roots are fragments, which this crate builds on the element prototype.
-            Some(NodeData::ShadowRoot(_)) => protos.element.clone(),
+            Some(NodeData::ShadowRoot(_)) => protos.shadow_root.clone(),
             Some(NodeData::Element(_)) | Some(NodeData::AnonymousBlock(_)) => {
                 protos.element.clone()
             }
@@ -353,6 +353,14 @@ pub(crate) fn init_protos(ctx: &DomCtx, context: &mut Context) {
     element_proto.set_prototype(Some(node_proto.clone()));
     element::init_element_proto(&element_proto, context);
     hyperlink::init_hyperlink_accessors(&element_proto, context);
+    shadow::init_element_shadow_api(&element_proto, context);
+    shadow::init_node_shadow_api(&node_proto, context);
+
+    // Shadow roots are document fragments, which this crate builds on the element
+    // prototype (see `node::is_fragment`).
+    let shadow_root_proto = JsObject::with_object_proto(context.intrinsics());
+    shadow_root_proto.set_prototype(Some(element_proto.clone()));
+    shadow::init_shadow_root_proto(&shadow_root_proto, context);
 
     let character_data_proto = JsObject::with_object_proto(context.intrinsics());
     character_data_proto.set_prototype(Some(node_proto.clone()));
@@ -376,6 +384,7 @@ pub(crate) fn init_protos(ctx: &DomCtx, context: &mut Context) {
     ctx.state.borrow_mut().protos = Some(DomProtos {
         node: node_proto,
         element: element_proto,
+        shadow_root: shadow_root_proto,
         character_data: character_data_proto,
         document: document_proto,
         event: event_proto,

@@ -371,6 +371,9 @@ const BOOTSTRAP_JS: &str = r#"
         globalThis.Window = makeInterface("Window", windowProto);
     }
 
+    globalThis.ShadowRoot = makeInterface("ShadowRoot", globalThis.__blitzShadowRootProto);
+    delete globalThis.__blitzShadowRootProto;
+
     for (const name of [
         "EventTarget", "CharacterData", "Text", "Comment", "DocumentFragment",
         "HTMLInputElement", "HTMLTextAreaElement", "HTMLSelectElement",
@@ -1328,6 +1331,13 @@ impl ScriptRuntime {
         .expect("failed to register boa_runtime extensions");
 
         crate::dom::init_protos(&ctx, &mut context);
+        // Handed to the bootstrap script, which makes the `ShadowRoot` interface from it.
+        let shadow_root_proto = ctx.state.borrow().protos().shadow_root.clone();
+        register_global(
+            &mut context,
+            "__blitzShadowRootProto",
+            shadow_root_proto.into(),
+        );
 
         // `document`
         let root_id = ctx.doc.borrow().root_node().id;
@@ -1468,10 +1478,35 @@ impl ScriptRuntime {
         }
     }
 
-    /// Run pending promise jobs (microtasks)
+    /// Run pending promise jobs (microtasks), then fire `slotchange` at the slots whose
+    /// assigned nodes changed meanwhile (the DOM standard's "signal a slot change"
+    /// queues it as a microtask too), until neither is left.
     pub fn run_jobs(&mut self, description: &str) {
-        if let Err(error) = self.context.run_jobs() {
-            report_js_error(&self.ctx, &mut self.context, description, &error);
+        loop {
+            if let Err(error) = self.context.run_jobs() {
+                report_js_error(&self.ctx, &mut self.context, description, &error);
+            }
+            let slots = self.ctx.doc.borrow_mut().take_slotchange_slots();
+            if slots.is_empty() {
+                break;
+            }
+            let mut fired = std::collections::HashSet::new();
+            for slot_id in slots {
+                if !fired.insert(slot_id) || self.ctx.doc.borrow().get_node(slot_id).is_none() {
+                    continue;
+                }
+                let chain = self.ctx.doc.borrow().node_chain(slot_id);
+                let mut event_state = EventState::default();
+                self.dispatch_event_inner(
+                    &chain,
+                    "slotchange",
+                    true,
+                    |ctx, target, context| {
+                        create_event(ctx, "slotchange", true, false, target, context)
+                    },
+                    &mut event_state,
+                );
+            }
         }
     }
 

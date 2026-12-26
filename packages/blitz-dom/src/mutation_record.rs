@@ -207,3 +207,28 @@ mod tests {
         assert!(!doc.is_recording_mutations());
     }
 }
+
+#[cfg(test)]
+mod image_tests {
+    use markup5ever::{QualName, local_name, ns};
+
+    use crate::{BaseDocument, DocumentConfig};
+
+    #[test]
+    fn failed_image_fetches_are_reported_to_the_host() {
+        // The default net provider fetches nothing: it drops each handler, which reports
+        // the fetch as failed.
+        let mut doc = BaseDocument::new(DocumentConfig {
+            base_url: Some("https://example.com/".into()),
+            ..Default::default()
+        });
+        doc.set_report_image_loads(true);
+        let mut m = doc.mutate();
+        let img = m.create_element(QualName::new(None, ns!(html), local_name!("img")), vec![]);
+        m.set_attribute(img, QualName::new(None, ns!(), local_name!("src")), "a.png");
+        drop(m);
+        doc.handle_messages();
+        assert_eq!(doc.take_image_load_events(), vec![(img, false)]);
+        assert!(doc.take_image_load_events().is_empty());
+    }
+}

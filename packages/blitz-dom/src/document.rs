@@ -381,6 +381,9 @@ pub struct BaseDocument {
     /// Changes recorded for the host's `MutationObserver`s, while it asks for them
     /// (see [`crate::MutationRecord`]).
     pub(crate) mutation_records: Option<Vec<crate::MutationRecord>>,
+    /// `<img>` loads that finished (`true`) or failed, while the host asks for them
+    /// (see [`BaseDocument::set_report_image_loads`]).
+    pub(crate) image_load_events: Option<Vec<(NodeId, bool)>>,
 
     // Service providers
     /// Network provider. Can be used to fetch assets.
@@ -526,6 +529,7 @@ impl BaseDocument {
             pending_critical_resources: HashSet::new(),
             stylesheets_block_rendering: true,
             mutation_records: None,
+            image_load_events: None,
             controls_to_form: HashMap::new(),
             net_provider,
             navigation_provider,
@@ -1291,6 +1295,27 @@ impl BaseDocument {
     /// potentially render-blocking"); one a script adds, or one inserted with `innerHTML`,
     /// is not. A host that runs scripts turns this on while its parser runs and off
     /// otherwise, so a stylesheet a script adds late doesn't blank the page while it loads.
+    /// Start or stop collecting finished `<img>` loads for the host, which fires their
+    /// `load` and `error` events (see [`Self::take_image_load_events`]).
+    pub fn set_report_image_loads(&mut self, report: bool) {
+        self.image_load_events = report.then(Vec::new);
+    }
+
+    /// The `<img>` elements whose image loaded (`true`) or failed (`false`) since the
+    /// last call, in the order that happened. A cached image counts as loaded at once.
+    pub fn take_image_load_events(&mut self) -> Vec<(NodeId, bool)> {
+        self.image_load_events
+            .as_mut()
+            .map(std::mem::take)
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn report_image_load(&mut self, node_id: NodeId, loaded: bool) {
+        if let Some(events) = self.image_load_events.as_mut() {
+            events.push((node_id, loaded));
+        }
+    }
+
     pub fn set_stylesheets_block_rendering(&mut self, block: bool) {
         self.stylesheets_block_rendering = block;
     }
@@ -1306,8 +1331,13 @@ impl BaseDocument {
         let resource = match res.result {
             Ok(resource) => resource,
             Err(err) => {
-                if let Some(url) = res.resolved_url.as_ref() {
+                if let Some(url) = res.request_url.as_ref().or(res.resolved_url.as_ref()) {
                     let waiting_nodes = self.pending_images.remove(url).unwrap_or_default();
+                    for (node_id, kind) in &waiting_nodes {
+                        if matches!(kind, ImageType::Image) {
+                            self.report_image_load(*node_id, false);
+                        }
+                    }
                     #[cfg(feature = "tracing")]
                     tracing::warn!(
                         url = url.as_str(),
@@ -1344,7 +1374,7 @@ impl BaseDocument {
                 // Create the ImageData and cache it
                 let image = ImageData::Raster(RasterImageData::new(width, height, image_data));
 
-                let Some(url) = res.resolved_url.as_ref() else {
+                let Some(url) = res.request_url.as_ref().or(res.resolved_url.as_ref()) else {
                     return;
                 };
 
@@ -1355,7 +1385,7 @@ impl BaseDocument {
                 // Create the ImageData and cache it
                 let image = ImageData::Svg(svg);
 
-                let Some(url) = res.resolved_url.as_ref() else {
+                let Some(url) = res.request_url.as_ref().or(res.resolved_url.as_ref()) else {
                     return;
                 };
 
@@ -1445,6 +1475,7 @@ impl BaseDocument {
                     // Clear layout cache
                     node.clear_layout_cache();
                     node.insert_damage(ALL_DAMAGE);
+                    self.report_image_load(node_id, true);
                 }
                 ImageType::Background(idx) | ImageType::Mask(idx) => {
                     let layer_image = node.element_data_mut().and_then(|el| {
@@ -3378,6 +3409,7 @@ mod font_face_override_tests {
             request_id: 0,
             node_id: None,
             resolved_url: Some(String::from("test://aliased-family")),
+            request_url: None,
             result: Ok(Resource::Font(
                 blitz_traits::net::Bytes::from_static(crate::BULLET_FONT),
                 FontFaceOverrides {

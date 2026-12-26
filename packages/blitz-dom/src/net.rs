@@ -81,6 +81,9 @@ pub(crate) struct ResourceHandler<T: Send + Sync + 'static> {
     data: T,
     /// Whether `respond` ran; see the `Drop` impl.
     responded: AtomicBool,
+    /// The URL requested, when the document keys pending work by it (images): the
+    /// response may come from a redirect, and a failure has no response URL at all.
+    request_url: Option<String>,
 }
 
 /// A provider drops the handler without calling it when the fetch fails (a network error,
@@ -95,6 +98,7 @@ impl<T: Send + Sync + 'static> Drop for ResourceHandler<T> {
                     request_id: self.request_id,
                     node_id: self.node_id,
                     resolved_url: None,
+                    request_url: self.request_url.take(),
                     result: Err(String::from("fetch failed")),
                 }));
             self.shell_provider.request_redraw();
@@ -119,7 +123,24 @@ impl<T: Send + Sync + 'static> ResourceHandler<T> {
             shell_provider,
             data,
             responded: AtomicBool::new(false),
+            request_url: None,
         }
+    }
+
+    /// Like [`Self::boxed`], remembering the URL requested (see `request_url`).
+    pub(crate) fn boxed_for_url(
+        tx: Sender<DocumentEvent>,
+        doc_id: usize,
+        shell_provider: Arc<dyn ShellProvider>,
+        data: T,
+        request_url: String,
+    ) -> Box<dyn NetHandler>
+    where
+        ResourceHandler<T>: NetHandler,
+    {
+        let mut handler = Self::new(tx, doc_id, None, shell_provider, data);
+        handler.request_url = Some(request_url);
+        Box::new(handler) as _
     }
 
     pub(crate) fn boxed(
@@ -145,6 +166,7 @@ impl<T: Send + Sync + 'static> ResourceHandler<T> {
             request_id: self.request_id,
             node_id: self.node_id,
             resolved_url: Some(resolved_url),
+            request_url: self.request_url.clone(),
             result,
         };
         let _ = self.tx.send(DocumentEvent::ResourceLoad(response));
@@ -157,6 +179,8 @@ pub struct ResourceLoadResponse {
     pub request_id: usize,
     pub node_id: Option<NodeId>,
     pub resolved_url: Option<String>,
+    /// The URL requested, if the requester asked to have it back.
+    pub request_url: Option<String>,
     pub result: Result<Resource, String>,
 }
 

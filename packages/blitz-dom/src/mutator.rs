@@ -389,8 +389,12 @@ impl DocumentMutator<'_> {
         }
 
         // If node if not in the document, then don't apply any special behaviours
-        // and simply set the attribute value
+        // and simply set the attribute value. Except an image's `src`: browsers load it
+        // even while detached (`new Image().src = …` preloads and fires `load`).
         if !node.flags.is_in_document() {
+            if (tag, attr) == tag_and_attr!("img", "src") {
+                self.load_image(node_id, true);
+            }
             return;
         }
 
@@ -403,7 +407,7 @@ impl DocumentMutator<'_> {
         if (tag, attr) == tag_and_attr!("input", "checked") {
             set_input_checked_state(element, value.to_string());
         } else if (tag, attr) == tag_and_attr!("img", "src") {
-            self.load_image(node_id);
+            self.load_image(node_id, true);
         } else if (tag, attr) == tag_and_attr!("canvas", "src") {
             self.load_custom_paint_src(node_id);
         } else if (tag, attr) == tag_and_attr!("link", "href")
@@ -976,7 +980,7 @@ impl<'doc> DocumentMutator<'doc> {
         let mut ops = mem::take(&mut self.eager_op_queue);
         for op in ops.drain(0..) {
             match op {
-                SpecialOp::LoadImage(node_id) => self.load_image(node_id),
+                SpecialOp::LoadImage(node_id) => self.load_image(node_id, false),
                 SpecialOp::LoadIframe(node_id) => self.load_iframe(node_id),
                 SpecialOp::LoadStylesheet(node_id) => self.load_linked_stylesheet(node_id),
                 SpecialOp::UnloadStylesheet(node_id) => self.unload_stylesheet(node_id),
@@ -1213,7 +1217,9 @@ impl<'doc> DocumentMutator<'doc> {
         self.doc.stylesheet_generation += 1;
     }
 
-    fn load_image(&mut self, target_id: NodeId) {
+    /// Load `<img>` `target_id`'s `src`. `src_changed` is false when the element was only
+    /// inserted: an image it already shows is then not reported as loaded again.
+    fn load_image(&mut self, target_id: NodeId, src_changed: bool) {
         let node = &self.doc.nodes[target_id];
         if let Some(raw_src) = node.attr(local_name!("src")) {
             if !raw_src.is_empty() {
@@ -1225,10 +1231,15 @@ impl<'doc> DocumentMutator<'doc> {
                     #[cfg(feature = "tracing")]
                     tracing::info!("Loading image {src_string} from cache");
                     let node = &mut self.doc.nodes[target_id];
-                    node.element_data_mut().unwrap().special_data =
+                    let element = node.element_data_mut().unwrap();
+                    let shown = matches!(element.special_data, SpecialElementData::Image(_));
+                    element.special_data =
                         SpecialElementData::Image(Box::new(cached_image.clone()));
                     node.clear_layout_cache();
                     node.insert_damage(ALL_DAMAGE);
+                    if src_changed || !shown {
+                        self.doc.report_image_load(target_id, true);
+                    }
                     return;
                 }
 
@@ -1236,7 +1247,13 @@ impl<'doc> DocumentMutator<'doc> {
                 if let Some(waiting_list) = self.doc.pending_images.get_mut(src_string) {
                     #[cfg(feature = "tracing")]
                     tracing::info!("Image {src_string} already pending, queueing node {target_id}");
-                    waiting_list.push((target_id, ImageType::Image));
+                    // Inserting an element whose image is still loading asks again.
+                    if !waiting_list
+                        .iter()
+                        .any(|&(id, kind)| id == target_id && matches!(kind, ImageType::Image))
+                    {
+                        waiting_list.push((target_id, ImageType::Image));
+                    }
                     return;
                 }
 
@@ -1247,15 +1264,17 @@ impl<'doc> DocumentMutator<'doc> {
                     .pending_images
                     .insert(src_string.to_string(), vec![(target_id, ImageType::Image)]);
 
+                let request_url = src_string.to_string();
                 self.doc.net_provider.fetch(
                     self.doc.id(),
                     self.doc.build_request(src),
-                    ResourceHandler::boxed(
+                    // No node id: every node waiting on the URL is in `pending_images`.
+                    ResourceHandler::boxed_for_url(
                         self.doc.tx.clone(),
                         self.doc.id(),
-                        None, // Don't pass node_id, we'll handle it via pending_images
                         self.doc.shell_provider.clone(),
                         ImageHandler::new(ImageType::Image),
+                        request_url,
                     ),
                 );
             }

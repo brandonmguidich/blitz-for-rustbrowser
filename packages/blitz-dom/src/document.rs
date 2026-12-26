@@ -443,6 +443,12 @@ pub struct BaseDocument {
     pub(crate) pending_slotchange: Vec<NodeId>,
     /// The shadow root each shadow-tree `<style>`/`<link>` node's sheet was added to.
     pub(crate) shadow_sheet_owners: HashMap<NodeId, NodeId>,
+    /// Constructed stylesheets (`new CSSStyleSheet()`), by the (never inserted) node the
+    /// host made to own each. They apply only where adopted.
+    pub(crate) constructed_sheets: HashMap<NodeId, DocumentStyleSheet>,
+    /// The constructed sheets the document adopted, in order, as registered with the
+    /// stylist. They come after the document's own sheets in the cascade.
+    pub(crate) document_adopted: Vec<(NodeId, DocumentStyleSheet)>,
 
     // Tracks in-flight "critical" resources (e.g. stylesheets linked from the `<head>`),
     // keyed by request id
@@ -634,6 +640,8 @@ impl BaseDocument {
             dirty_shadow_roots: HashSet::new(),
             pending_slotchange: Vec::new(),
             shadow_sheet_owners: HashMap::new(),
+            constructed_sheets: HashMap::new(),
+            document_adopted: Vec::new(),
             pending_critical_resources: HashSet::new(),
             stylesheets_block_rendering: true,
             mutation_records: None,
@@ -1487,6 +1495,9 @@ impl BaseDocument {
                 self.shadow_roots.remove(&node_id);
                 self.dirty_shadow_roots.remove(&node_id);
             }
+            if self.constructed_sheets.remove(&node_id).is_some() {
+                self.unadopt_everywhere(node_id);
+            }
 
             // Anonymous blocks live only in the slab, so deallocate the ones this
             // node owns rather than leaking them.
@@ -1766,6 +1777,9 @@ impl BaseDocument {
             .next()
             .map(|(_, sheet)| sheet);
 
+        // Adopted sheets come after all of the document's own.
+        let insertion_point =
+            insertion_point.or_else(|| self.document_adopted.first().map(|(_, sheet)| sheet));
         if let Some(insertion_point) = insertion_point {
             self.stylist.insert_stylesheet_before(
                 stylesheet,

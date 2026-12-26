@@ -92,6 +92,10 @@ pub struct ShadowRootData {
     pub sheets: BTreeMap<NodeId, DocumentStyleSheet>,
     /// The sheets above as Stylo sees them, and the cascade data built from them.
     pub author_styles: AuthorStyles<DocumentStyleSheet>,
+    /// Constructed stylesheets this root adopted (`shadowRoot.adoptedStyleSheets`), in
+    /// order, by owner node, with the sheet registered in `author_styles` for each. They
+    /// come after `sheets` in the cascade.
+    pub adopted: Vec<(NodeId, DocumentStyleSheet)>,
     /// Slot assignment must be recomputed before the next read or style pass.
     pub slots_dirty: bool,
 }
@@ -105,6 +109,7 @@ impl ShadowRootData {
             declarative,
             sheets: BTreeMap::new(),
             author_styles: AuthorStyles::new(),
+            adopted: Vec::new(),
             slots_dirty: true,
         }
     }
@@ -118,7 +123,8 @@ impl ShadowRootData {
 impl Clone for ShadowRootData {
     /// Clones the root's options and host. The stylesheets belong to the root's own
     /// `<style>` and `<link>` nodes, so a clone starts without any: cloning those nodes
-    /// into the new root adds their sheets again.
+    /// into the new root adds their sheets again. Adopted sheets aren't cloned either, as
+    /// in browsers.
     fn clone(&self) -> Self {
         Self::new(self.host, self.init, self.declarative)
     }
@@ -131,6 +137,7 @@ impl fmt::Debug for ShadowRootData {
             .field("init", &self.init)
             .field("declarative", &self.declarative)
             .field("sheets", &self.sheets.len())
+            .field("adopted", &self.adopted.len())
             .field("slots_dirty", &self.slots_dirty)
             .finish()
     }

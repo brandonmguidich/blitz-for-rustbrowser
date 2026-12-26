@@ -269,16 +269,21 @@ impl DocumentMutator<'_> {
         let node_is_in_document = self.doc.nodes[node_id].flags.is_in_document();
         if node_is_in_document {
             self.doc.snapshot_node(node_id);
+            self.doc.snapshot_attr_changed(node_id, &name.local);
 
             let node = &mut self.doc.nodes[node_id];
+            // With a snapshot, Stylo's invalidation finds the descendants and siblings that
+            // selectors on this attribute reach (`.on .x`, `[open] + p`); only the element
+            // itself needs a forced restyle, for `style` and presentational attributes.
+            // Without one (never styled), restyle what it and its siblings may match.
+            let precise = node.has_snapshot();
             if let Some(mut data) = node.try_stylo_element_data_mut().and_then(|s| s.get_mut()) {
-                data.hint |= RestyleHint::restyle_subtree();
+                data.hint |= attribute_restyle_hint(precise);
                 data.damage.insert(ALL_DAMAGE);
             }
             node.mark_damaged();
 
-            // TODO: make this fine grained / conditional based on ElementSelectorFlags
-            let parent = node.parent;
+            let parent = node.parent.filter(|_| !precise);
             if let Some(parent_id) = parent {
                 let parent = &mut self.doc.nodes[parent_id];
                 if let Some(mut data) = parent
@@ -403,11 +408,13 @@ impl DocumentMutator<'_> {
         let node_is_in_document = self.doc.nodes[node_id].flags.is_in_document();
         if node_is_in_document {
             self.doc.snapshot_node(node_id);
+            self.doc.snapshot_attr_changed(node_id, &name.local);
 
             let node = &mut self.doc.nodes[node_id];
+            let precise = node.has_snapshot();
 
             if let Some(mut data) = node.try_stylo_element_data_mut().and_then(|s| s.get_mut()) {
-                data.hint |= RestyleHint::restyle_subtree();
+                data.hint |= attribute_restyle_hint(precise);
                 data.damage.insert(ALL_DAMAGE);
             }
             node.mark_damaged();
@@ -1814,5 +1821,15 @@ mod test {
             assert_eq!(in_rule_tree.read_with(&guard).declarations().len(), 2);
             assert_eq!(after_remove.read_with(&guard).declarations().len(), 1);
         }
+    }
+}
+
+/// What an element whose attribute changed must restyle. `precise` when the change was
+/// snapshotted, so Stylo's snapshot invalidation covers whatever selectors depend on it.
+fn attribute_restyle_hint(precise: bool) -> RestyleHint {
+    if precise {
+        RestyleHint::RESTYLE_SELF
+    } else {
+        RestyleHint::restyle_subtree()
     }
 }

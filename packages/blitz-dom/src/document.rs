@@ -1568,6 +1568,19 @@ impl BaseDocument {
         }
     }
 
+    /// Record in `node_id`'s snapshot that attribute `name` changed. The snapshot lists the
+    /// attributes the element had before; one being added was not among them, and Stylo's
+    /// invalidation only looks at the listed names, so `[data-x] p` would miss it.
+    pub(crate) fn snapshot_attr_changed(&mut self, node_id: NodeId, name: &LocalName) {
+        let opaque_node_id = TNode::opaque(&&self.nodes[node_id]);
+        if let Some(snapshot) = self.snapshots.get_mut(&opaque_node_id) {
+            let name = GenericAtomIdent(name.clone());
+            if !snapshot.changed_attrs.contains(&name) {
+                snapshot.changed_attrs.push(name);
+            }
+        }
+    }
+
     /// Returns whether any style rule depends on any of the given [`ElementState`] bits.
     /// If not, changing those bits cannot affect styling and snapshotting can be skipped.
     pub fn style_depends_on_state(&self, state: ElementState) -> bool {

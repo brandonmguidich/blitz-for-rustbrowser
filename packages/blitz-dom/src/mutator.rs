@@ -15,8 +15,8 @@ use crate::node::{CanvasData, NodeFlags, SpecialElementData};
 use crate::stylo::DeviceChanges;
 use crate::util::ImageType;
 use crate::{
-    Attribute, BaseDocument, Document, ElementData, Node, NodeData, QualName, local_name, nsname,
-    qual_name,
+    Attribute, BaseDocument, Document, ElementData, MutationRecord, Node, NodeData, QualName,
+    local_name, nsname, qual_name,
 };
 use blitz_traits::shell::Viewport;
 use selectors::matching::ElementSelectorFlags;
@@ -217,6 +217,13 @@ impl DocumentMutator<'_> {
 
     /// Set the text of a text or comment node
     pub fn set_node_text(&mut self, node_id: NodeId, value: &str) {
+        if let NodeData::Text(text) = &self.doc.nodes[node_id].data {
+            let old_value = text.content.clone();
+            self.doc.record_mutation(|_| MutationRecord::CharacterData {
+                target: node_id,
+                old_value,
+            });
+        }
         let node_is_in_document = self.doc.nodes[node_id].flags.is_in_document();
         let node = &mut self.doc.nodes[node_id];
 
@@ -316,6 +323,11 @@ impl DocumentMutator<'_> {
     }
 
     pub fn set_attribute(&mut self, node_id: NodeId, name: QualName, value: &str) {
+        self.doc.record_mutation(|doc| MutationRecord::Attribute {
+            target: node_id,
+            old_value: doc.attribute_value(node_id, &name),
+            name: name.clone(),
+        });
         let node_is_in_document = self.doc.nodes[node_id].flags.is_in_document();
         if node_is_in_document {
             self.doc.snapshot_node(node_id, &name.local);
@@ -478,6 +490,16 @@ impl DocumentMutator<'_> {
     }
 
     pub fn clear_attribute(&mut self, node_id: NodeId, name: QualName) {
+        // Removing an attribute the element doesn't have is no change.
+        if self.doc.is_recording_mutations() {
+            if let Some(old_value) = self.doc.attribute_value(node_id, &name) {
+                self.doc.record_mutation(|_| MutationRecord::Attribute {
+                    target: node_id,
+                    name: name.clone(),
+                    old_value: Some(old_value),
+                });
+            }
+        }
         let node_is_in_document = self.doc.nodes[node_id].flags.is_in_document();
         if node_is_in_document {
             self.doc.snapshot_node(node_id, &name.local);
@@ -654,6 +676,18 @@ impl DocumentMutator<'_> {
         // nearest surviving ancestor.
         self.process_removed_subtree(node_id);
 
+        if let Some(parent_id) = self.doc.nodes[node_id].parent {
+            self.doc.record_mutation(|doc| {
+                let (previous_sibling, next_sibling) = doc.siblings_of(parent_id, node_id);
+                MutationRecord::ChildList {
+                    target: parent_id,
+                    added: Vec::new(),
+                    removed: vec![node_id],
+                    previous_sibling,
+                    next_sibling,
+                }
+            });
+        }
         let node = &mut self.doc.nodes[node_id];
 
         // Update child_idx values
@@ -936,6 +970,16 @@ impl DocumentMutator<'_> {
             let Some(old_parent_id) = child.parent.take() else {
                 continue;
             };
+            self.doc.record_mutation(|doc| {
+                let (previous_sibling, next_sibling) = doc.siblings_of(old_parent_id, child_id);
+                MutationRecord::ChildList {
+                    target: old_parent_id,
+                    added: Vec::new(),
+                    removed: vec![child_id],
+                    previous_sibling,
+                    next_sibling,
+                }
+            });
 
             let old_parent = &mut self.doc.nodes[old_parent_id];
             old_parent.insert_damage(ALL_DAMAGE);
@@ -965,6 +1009,16 @@ impl DocumentMutator<'_> {
                 parent_id,
                 Range::from(index..index + child_ids.len()),
             );
+        }
+
+        if let (Some(&first), Some(&last)) = (child_ids.first(), child_ids.last()) {
+            self.doc.record_mutation(|doc| MutationRecord::ChildList {
+                target: parent_id,
+                added: child_ids.to_vec(),
+                removed: Vec::new(),
+                previous_sibling: doc.siblings_of(parent_id, first).0,
+                next_sibling: doc.siblings_of(parent_id, last).1,
+            });
         }
 
         for child_id in child_ids.iter().copied() {

@@ -77,16 +77,19 @@ impl BaseDocument {
     }
 
     /// How many records are waiting, so a host can later merge the ones one of its
-    /// operations made (see [`BaseDocument::merge_removals_since`]).
+    /// operations made (see [`BaseDocument::merge_child_list_since`]).
     pub fn mutation_record_count(&self) -> usize {
         self.mutation_records.as_ref().map_or(0, Vec::len)
     }
 
-    /// Merge the records from `start` on that remove consecutive children of one parent
-    /// into one record per run, as the DOM reports a single operation that removes all
-    /// children (`textContent = ""`, `replaceChildren()`): one `childList` record whose
-    /// `removedNodes` lists them all, instead of one record per child.
-    pub fn merge_removals_since(&mut self, start: usize) {
+    /// Merge the `childList` records from `start` on into one record per run of
+    /// changes to one parent, as the DOM reports a single operation that replaces
+    /// children (`textContent =`, `innerHTML =`, `replaceChildren()`): consecutive
+    /// removals of neighbouring children become one record listing them all, insertions
+    /// that continue the previous record's insertion join it, and an insertion where the
+    /// previous record removed nodes (same siblings) joins that record. A host calls it
+    /// only around one such operation: separate calls stay separate records in browsers.
+    pub fn merge_child_list_since(&mut self, start: usize) {
         let Some(records) = self.mutation_records.as_mut() else {
             return;
         };
@@ -100,25 +103,39 @@ impl BaseDocument {
                     target: last_target,
                     added: last_added,
                     removed: last_removed,
+                    previous_sibling: last_previous,
                     next_sibling: last_next,
-                    ..
                 }),
                 MutationRecord::ChildList {
                     target,
                     added,
                     removed,
+                    previous_sibling,
                     next_sibling,
-                    ..
                 },
             ) = (merged.last_mut(), &record)
-                && last_added.is_empty()
-                && added.is_empty()
                 && *last_target == *target
-                && *last_next == removed.first().copied()
             {
-                last_removed.extend_from_slice(removed);
-                *last_next = *next_sibling;
-                continue;
+                // More neighbouring children removed.
+                if last_added.is_empty()
+                    && added.is_empty()
+                    && *last_next == removed.first().copied()
+                {
+                    last_removed.extend_from_slice(removed);
+                    *last_next = *next_sibling;
+                    continue;
+                }
+                // Inserted where the previous record removed, or right after its
+                // insertion.
+                let continues = if last_added.is_empty() {
+                    *last_previous == *previous_sibling && *last_next == *next_sibling
+                } else {
+                    last_added.last().copied() == *previous_sibling && *last_next == *next_sibling
+                };
+                if removed.is_empty() && continues {
+                    last_added.extend_from_slice(added);
+                    continue;
+                }
             }
             merged.push(record);
         }
@@ -193,13 +210,47 @@ mod tests {
             }
         }
         assert_eq!(doc.mutation_record_count(), 3);
-        doc.merge_removals_since(start);
+        doc.merge_child_list_since(start);
         assert_eq!(
             doc.take_mutation_records(),
             vec![MutationRecord::ChildList {
                 target: parent,
                 added: Vec::new(),
                 removed: kids,
+                previous_sibling: None,
+                next_sibling: None,
+            }]
+        );
+    }
+
+    #[test]
+    fn a_replacement_of_all_children_is_one_record() {
+        let mut doc = BaseDocument::new(DocumentConfig::default());
+        let (parent, old) = {
+            let mut m = doc.mutate();
+            let parent = m.create_element(name("div"), Vec::new());
+            let old = m.create_text_node("old");
+            m.append_children(parent, &[old]);
+            (parent, old)
+        };
+        doc.set_record_mutations(true);
+        let start = doc.mutation_record_count();
+        let new = {
+            let mut m = doc.mutate();
+            m.remove_node(old);
+            let a = m.create_element(name("a"), Vec::new());
+            let b = m.create_element(name("b"), Vec::new());
+            m.append_children(parent, &[a]);
+            m.append_children(parent, &[b]);
+            vec![a, b]
+        };
+        doc.merge_child_list_since(start);
+        assert_eq!(
+            doc.take_mutation_records(),
+            vec![MutationRecord::ChildList {
+                target: parent,
+                added: new,
+                removed: vec![old],
                 previous_sibling: None,
                 next_sibling: None,
             }]

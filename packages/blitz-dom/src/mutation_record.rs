@@ -1,0 +1,209 @@
+//! A log of DOM changes for hosts that implement `MutationObserver`.
+//!
+//! Recording is off by default and costs one branch per change while off. A host that has
+//! observers turns it on with [`BaseDocument::set_record_mutations`], drains the log with
+//! [`BaseDocument::take_mutation_records`] at its microtask checkpoint, and matches each
+//! record against its observers' targets and options.
+//!
+//! Changes are recorded where [`DocumentMutator`](crate::DocumentMutator) makes them, so
+//! script calls, `innerHTML` and the parser are all covered. Nodes that a change *drops*
+//! (`remove_and_drop_*`) are not recorded, because their ids are freed and may be reused
+//! before the host reads the log; a host that needs `removedNodes` for them detaches
+//! instead of dropping while it records.
+
+use blitz_traits::node_id::NodeId;
+use markup5ever::QualName;
+
+use crate::BaseDocument;
+
+/// One change to the document, in the terms of the DOM's `MutationRecord`.
+#[derive(Debug, Clone, PartialEq)]
+pub enum MutationRecord {
+    /// Children were added to or removed from `target`.
+    ChildList {
+        /// The parent whose child list changed.
+        target: NodeId,
+        /// The nodes inserted, in order.
+        added: Vec<NodeId>,
+        /// The nodes removed, in order.
+        removed: Vec<NodeId>,
+        /// The sibling before the added or removed nodes.
+        previous_sibling: Option<NodeId>,
+        /// The sibling after the added or removed nodes.
+        next_sibling: Option<NodeId>,
+    },
+    /// An attribute of `target` was set or removed.
+    Attribute {
+        /// The element.
+        target: NodeId,
+        /// The attribute's name.
+        name: QualName,
+        /// Its value before the change (`None` if it was absent).
+        old_value: Option<String>,
+    },
+    /// The text of a text node changed.
+    CharacterData {
+        /// The text node.
+        target: NodeId,
+        /// Its text before the change.
+        old_value: String,
+    },
+}
+
+impl BaseDocument {
+    /// Start or stop recording changes. Stopping discards records not yet taken.
+    pub fn set_record_mutations(&mut self, record: bool) {
+        self.mutation_records = record.then(Vec::new);
+    }
+
+    /// Whether changes are being recorded.
+    pub fn is_recording_mutations(&self) -> bool {
+        self.mutation_records.is_some()
+    }
+
+    /// Whether records are waiting to be taken.
+    pub fn has_mutation_records(&self) -> bool {
+        self.mutation_records
+            .as_ref()
+            .is_some_and(|r| !r.is_empty())
+    }
+
+    /// The changes recorded since the last call, oldest first.
+    pub fn take_mutation_records(&mut self) -> Vec<MutationRecord> {
+        self.mutation_records
+            .as_mut()
+            .map(std::mem::take)
+            .unwrap_or_default()
+    }
+
+    /// Append a record if recording is on.
+    pub(crate) fn record_mutation(&mut self, record: impl FnOnce(&Self) -> MutationRecord) {
+        if self.mutation_records.is_some() {
+            let record = record(self);
+            if let Some(records) = self.mutation_records.as_mut() {
+                records.push(record);
+            }
+        }
+    }
+
+    /// The value of attribute `name` on `node_id`, if it has it.
+    pub(crate) fn attribute_value(&self, node_id: NodeId, name: &QualName) -> Option<String> {
+        self.nodes[node_id]
+            .attrs()?
+            .iter()
+            .find(|attr| attr.name == *name)
+            .map(|attr| attr.value.clone())
+    }
+
+    /// The siblings around `node_id` in its parent's child list, for a removal record.
+    pub(crate) fn siblings_of(
+        &self,
+        parent_id: NodeId,
+        node_id: NodeId,
+    ) -> (Option<NodeId>, Option<NodeId>) {
+        let children = &self.nodes[parent_id].children;
+        match children.iter().position(|&id| id == node_id) {
+            Some(i) => (
+                i.checked_sub(1).map(|p| children[p]),
+                children.get(i + 1).copied(),
+            ),
+            None => (None, None),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use markup5ever::{QualName, local_name, ns};
+
+    use super::MutationRecord;
+    use crate::{BaseDocument, DocumentConfig};
+
+    fn name(local: &str) -> QualName {
+        QualName::new(None, ns!(), local.into())
+    }
+
+    #[test]
+    fn records_only_while_recording() {
+        let mut doc = BaseDocument::new(DocumentConfig::default());
+        let root = doc.root_node().id;
+        let mut m = doc.mutate();
+        let a = m.create_element(QualName::new(None, ns!(html), local_name!("div")), vec![]);
+        m.append_children(root, &[a]);
+        drop(m);
+        assert!(!doc.has_mutation_records());
+
+        doc.set_record_mutations(true);
+        let mut m = doc.mutate();
+        let b = m.create_text_node("x");
+        let c = m.create_text_node("y");
+        m.append_children(a, &[b, c]);
+        m.set_attribute(a, name("id"), "one");
+        m.set_attribute(a, name("id"), "two");
+        m.clear_attribute(a, name("id"));
+        m.clear_attribute(a, name("missing"));
+        m.set_node_text(b, "z");
+        m.remove_node(b);
+        // Moving c into a new parent: removed from `a`, then added to `d`.
+        let d = m.create_element(QualName::new(None, ns!(html), local_name!("p")), vec![]);
+        m.append_children(d, &[c]);
+        drop(m);
+
+        let records = doc.take_mutation_records();
+        assert_eq!(
+            records,
+            vec![
+                MutationRecord::ChildList {
+                    target: a,
+                    added: vec![b, c],
+                    removed: vec![],
+                    previous_sibling: None,
+                    next_sibling: None
+                },
+                MutationRecord::Attribute {
+                    target: a,
+                    name: name("id"),
+                    old_value: None
+                },
+                MutationRecord::Attribute {
+                    target: a,
+                    name: name("id"),
+                    old_value: Some("one".into())
+                },
+                MutationRecord::Attribute {
+                    target: a,
+                    name: name("id"),
+                    old_value: Some("two".into())
+                },
+                MutationRecord::CharacterData {
+                    target: b,
+                    old_value: "x".into()
+                },
+                MutationRecord::ChildList {
+                    target: a,
+                    added: vec![],
+                    removed: vec![b],
+                    previous_sibling: None,
+                    next_sibling: Some(c)
+                },
+                MutationRecord::ChildList {
+                    target: a,
+                    added: vec![],
+                    removed: vec![c],
+                    previous_sibling: None,
+                    next_sibling: None
+                },
+                MutationRecord::ChildList {
+                    target: d,
+                    added: vec![c],
+                    removed: vec![],
+                    previous_sibling: None,
+                    next_sibling: None
+                },
+            ]
+        );
+        assert!(!doc.has_mutation_records());
+        doc.set_record_mutations(false);
+        assert!(!doc.is_recording_mutations());
+    }
+}

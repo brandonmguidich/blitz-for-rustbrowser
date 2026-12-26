@@ -378,6 +378,9 @@ pub struct BaseDocument {
     /// Whether stylesheets linked from the `<head>` from now on block rendering (see
     /// [`BaseDocument::set_stylesheets_block_rendering`]).
     pub(crate) stylesheets_block_rendering: bool,
+    /// Changes recorded for the host's `MutationObserver`s, while it asks for them
+    /// (see [`crate::MutationRecord`]).
+    pub(crate) mutation_records: Option<Vec<crate::MutationRecord>>,
 
     // Service providers
     /// Network provider. Can be used to fetch assets.
@@ -522,6 +525,7 @@ impl BaseDocument {
             pending_style_image_nodes: Vec::new(),
             pending_critical_resources: HashSet::new(),
             stylesheets_block_rendering: true,
+            mutation_records: None,
             controls_to_form: HashMap::new(),
             net_provider,
             navigation_provider,

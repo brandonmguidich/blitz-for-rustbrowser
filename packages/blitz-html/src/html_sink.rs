@@ -54,6 +54,11 @@ pub struct DocumentHtmlParser<'m, 'doc> {
     /// The document's quirks mode.
     pub quirks_mode: Cell<QuirksMode>,
     pub is_xml: bool,
+
+    /// Whether `<template shadowrootmode>` attaches a shadow root. True when parsing a
+    /// document; false for `innerHTML`, which (per the HTML standard) leaves such
+    /// templates as ordinary templates.
+    pub allow_declarative_shadow_roots: bool,
 }
 
 impl<'m, 'doc> DocumentHtmlParser<'m, 'doc> {
@@ -71,6 +76,7 @@ impl<'m, 'doc> DocumentHtmlParser<'m, 'doc> {
             errors: RefCell::new(Vec::new()),
             quirks_mode: Cell::new(QuirksMode::NoQuirks),
             is_xml: false,
+            allow_declarative_shadow_roots: true,
         }
     }
 
@@ -156,8 +162,6 @@ impl<'m, 'doc> DocumentHtmlParser<'m, 'doc> {
         element_id: NodeId,
         html: &str,
     ) {
-        let sink = DocumentHtmlParser::new(mutr);
-
         let opts = ParseOpts {
             tokenizer: TokenizerOpts::default(),
             tree_builder: TreeBuilderOpts {
@@ -168,7 +172,16 @@ impl<'m, 'doc> DocumentHtmlParser<'m, 'doc> {
                 quirks_mode: QuirksMode::NoQuirks,
             },
         };
-        html5ever::driver::parse_fragment_for_element(sink, opts, element_id, false, None)
+        // A shadow root's `innerHTML` is parsed in the context of its host (the HTML
+        // standard's fragment parsing algorithm takes the host as the context element).
+        let context_id = mutr
+            .doc
+            .get_node(element_id)
+            .and_then(|node| node.shadow_root_data())
+            .map_or(element_id, |data| data.host);
+        let mut sink = DocumentHtmlParser::new(mutr);
+        sink.allow_declarative_shadow_roots = false;
+        html5ever::driver::parse_fragment_for_element(sink, opts, context_id, false, None)
             .from_utf8()
             .read_from(&mut html.as_bytes())
             .unwrap();
@@ -303,6 +316,46 @@ impl<'m, 'doc> TreeSink for DocumentHtmlParser<'m, 'doc> {
         // Parse a template element's children into its (detached, inert)
         // "template contents" fragment node rather than into the element itself
         self.mutr().template_contents(*target)
+    }
+
+    fn allow_declarative_shadow_roots(&self, _intended_parent: &Self::Handle) -> bool {
+        self.allow_declarative_shadow_roots
+    }
+
+    /// `<template shadowrootmode="open|closed">`: attach a shadow root to the template's
+    /// parent and parse the template's contents into it
+    /// (<https://html.spec.whatwg.org/#parsing-main-inhead>, "A start tag whose tag name is
+    /// template"). Returns false (the template stays an ordinary template) when the host
+    /// can't take a shadow root.
+    fn attach_declarative_shadow(
+        &self,
+        location: &Self::Handle,
+        template: &Self::Handle,
+        attrs: &[html5ever::Attribute],
+    ) -> bool {
+        use blitz_dom::node::{ShadowRootInit, ShadowRootMode, SlotAssignmentMode};
+
+        let attr = |name: &str| attrs.iter().find(|attr| &*attr.name.local == name);
+        let mode = match attr("shadowrootmode").map(|attr| attr.value.to_ascii_lowercase()) {
+            Some(mode) if mode == "open" => ShadowRootMode::Open,
+            Some(mode) if mode == "closed" => ShadowRootMode::Closed,
+            _ => return false,
+        };
+        let init = ShadowRootInit {
+            mode,
+            delegates_focus: attr("shadowrootdelegatesfocus").is_some(),
+            slot_assignment: SlotAssignmentMode::Named,
+            clonable: attr("shadowrootclonable").is_some(),
+            serializable: attr("shadowrootserializable").is_some(),
+        };
+        let mut mutr = self.mutr();
+        match mutr.attach_declarative_shadow(*location, init) {
+            Ok(root_id) => {
+                mutr.set_template_contents(*template, root_id);
+                true
+            }
+            Err(_) => false,
+        }
     }
 
     fn same_node(&self, x: &Self::Handle, y: &Self::Handle) -> bool {

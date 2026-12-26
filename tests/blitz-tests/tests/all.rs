@@ -153,3 +153,4 @@ fn all_test_files_are_included() {
         }
     }
 }
+mod shadow_dom;

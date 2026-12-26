@@ -1,6 +1,7 @@
 #[cfg(feature = "devtools")]
 use blitz_traits::devtools::{
-    AttributeChanged, CharacterDataChanged, MutationRecord, NodeInserted, NodeRemoved,
+    AttributeChanged, CharacterDataChanged, MutationRecord as DevtoolsRecord, NodeInserted,
+    NodeRemoved,
 };
 use blitz_traits::node_id::NodeId;
 use markup5ever::{LocalName, ns};
@@ -87,7 +88,7 @@ pub struct DocumentMutator<'doc> {
 
     /// Mutations to report to the document's devtools provider on flush
     #[cfg(feature = "devtools")]
-    devtools_records: Vec<MutationRecord>,
+    devtools_records: Vec<DevtoolsRecord>,
 }
 
 impl Drop for DocumentMutator<'_> {
@@ -115,6 +116,28 @@ impl DocumentMutator<'_> {
             #[cfg(feature = "devtools")]
             devtools_records: Vec::new(),
         }
+    }
+
+    /// A shadow root has no box or style of its own: when its children change, the
+    /// damage (and, if `restyle`, the restyle) a parent gets goes to its host instead.
+    fn damage_host_of_shadow_root(&mut self, parent_id: NodeId, restyle: bool) {
+        let Some(host_id) = self.doc.nodes[parent_id]
+            .shadow_root_data()
+            .map(|data| data.host)
+        else {
+            return;
+        };
+        let host = &mut self.doc.nodes[host_id];
+        host.insert_damage(ALL_DAMAGE);
+        if restyle {
+            host.set_restyle_hint(RestyleHint::restyle_subtree());
+        }
+    }
+
+    /// Note that a change touched the rendered document, so a redraw is requested when
+    /// the mutator is dropped.
+    pub(crate) fn mark_mutations_occurred(&mut self) {
+        self.mutations_occurred = true;
     }
 
     // Query methods
@@ -205,6 +228,19 @@ impl DocumentMutator<'_> {
         contents_id
     }
 
+    /// Make `contents_id` the template's contents, so that what is parsed into the
+    /// template goes there. The parser uses it to parse a declarative shadow root's
+    /// `<template shadowrootmode>` straight into the shadow root.
+    pub fn set_template_contents(&mut self, template_id: NodeId, contents_id: NodeId) {
+        if let Some(element) = self
+            .doc
+            .get_node_mut(template_id)
+            .and_then(|node| node.element_data_mut())
+        {
+            element.template_contents = Some(contents_id);
+        }
+    }
+
     /// The "template contents" fragment node of a `<template>` element (if any)
     pub fn try_template_contents(&self, template_id: NodeId) -> Option<NodeId> {
         self.doc
@@ -236,7 +272,7 @@ impl DocumentMutator<'_> {
                     if node_is_in_document {
                         devtools!(
                             self,
-                            MutationRecord::CharacterDataChanged(CharacterDataChanged { node_id })
+                            DevtoolsRecord::CharacterDataChanged(CharacterDataChanged { node_id })
                         );
                     }
                 }
@@ -255,7 +291,7 @@ impl DocumentMutator<'_> {
             if node_is_in_document {
                 devtools!(
                     self,
-                    MutationRecord::CharacterDataChanged(CharacterDataChanged { node_id })
+                    DevtoolsRecord::CharacterDataChanged(CharacterDataChanged { node_id })
                 );
             }
             // Mark ancestors dirty so the style traversal visits this subtree.
@@ -265,7 +301,10 @@ impl DocumentMutator<'_> {
 
             // Also insert damage on the parent element, since text content changes
             // affect the parent's layout (text may wrap differently, change size, etc.)
-            if let Some(parent_id) = parent_id {
+            // (The flat-tree parent: the slot of slotted text, the host for text at the
+            // top of a shadow tree.)
+            let box_parent_id = self.doc.nodes[node_id].flat_parent();
+            if let Some(parent_id) = box_parent_id {
                 let parent = &mut self.doc.nodes[parent_id];
                 parent.insert_damage(ALL_DAMAGE);
             }
@@ -291,7 +330,7 @@ impl DocumentMutator<'_> {
                 if node_is_in_document {
                     devtools!(
                         self,
-                        MutationRecord::CharacterDataChanged(CharacterDataChanged { node_id })
+                        DevtoolsRecord::CharacterDataChanged(CharacterDataChanged { node_id })
                     );
                 }
                 if let Some(parent_id) = parent_id {
@@ -328,6 +367,7 @@ impl DocumentMutator<'_> {
             old_value: doc.attribute_value(node_id, &name),
             name: name.clone(),
         });
+        self.note_attribute_changed(node_id, &name.local);
         let node_is_in_document = self.doc.nodes[node_id].flags.is_in_document();
         if node_is_in_document {
             self.doc.snapshot_node(node_id, &name.local);
@@ -371,7 +411,7 @@ impl DocumentMutator<'_> {
         if node_is_in_document {
             devtools!(
                 self,
-                MutationRecord::AttributeChanged(AttributeChanged {
+                DevtoolsRecord::AttributeChanged(AttributeChanged {
                     node_id,
                     name: blitz_traits::SmolStr::new(&*name.local),
                 })
@@ -496,6 +536,7 @@ impl DocumentMutator<'_> {
     }
 
     pub fn clear_attribute(&mut self, node_id: NodeId, name: QualName) {
+        self.note_attribute_changed(node_id, &name.local);
         // Removing an attribute the element doesn't have is no change.
         if self.doc.is_recording_mutations() {
             if let Some(old_value) = self.doc.attribute_value(node_id, &name) {
@@ -541,7 +582,7 @@ impl DocumentMutator<'_> {
         if node_is_in_document {
             devtools!(
                 self,
-                MutationRecord::AttributeChanged(AttributeChanged {
+                DevtoolsRecord::AttributeChanged(AttributeChanged {
                     node_id,
                     name: blitz_traits::SmolStr::new(&*name.local),
                 })
@@ -676,6 +717,9 @@ impl DocumentMutator<'_> {
 
     /// Remove the node from it's parent but don't drop it
     pub fn remove_node(&mut self, node_id: NodeId) {
+        if let Some(parent_id) = self.doc.nodes[node_id].parent {
+            self.detach_from_slots(node_id, parent_id);
+        }
         let node_is_in_document = self.doc.nodes[node_id].flags.is_in_document();
         // Process the subtree *before* severing the parent link so that
         // interaction state referencing removed nodes can retarget to the
@@ -707,9 +751,10 @@ impl DocumentMutator<'_> {
                 self.restyle_for_child_list_change(parent_id, Range::from(index..index));
                 devtools!(
                     self,
-                    MutationRecord::NodeRemoved(NodeRemoved { parent_id, node_id })
+                    DevtoolsRecord::NodeRemoved(NodeRemoved { parent_id, node_id })
                 );
             }
+            self.damage_host_of_shadow_root(parent_id, node_is_in_document);
             self.maybe_record_node(parent_id);
         }
     }
@@ -725,6 +770,9 @@ impl DocumentMutator<'_> {
         node_id: NodeId,
         on_drop: &mut dyn FnMut(NodeId),
     ) -> Option<Node> {
+        if let Some(parent_id) = self.doc.nodes[node_id].parent {
+            self.detach_from_slots(node_id, parent_id);
+        }
         let node_is_in_document = self.doc.nodes[node_id].flags.is_in_document();
         self.process_removed_subtree(node_id);
 
@@ -743,10 +791,11 @@ impl DocumentMutator<'_> {
                 self.restyle_for_child_list_change(parent_id, Range::from(index..index));
                 devtools!(
                     self,
-                    MutationRecord::NodeRemoved(NodeRemoved { parent_id, node_id })
+                    DevtoolsRecord::NodeRemoved(NodeRemoved { parent_id, node_id })
                 );
             }
 
+            self.damage_host_of_shadow_root(parent_id, parent_is_in_doc);
             self.maybe_record_node(parent_id);
         }
 
@@ -762,14 +811,18 @@ impl DocumentMutator<'_> {
         if parent_is_in_doc {
             self.restyle_for_child_list_change(node_id, Range::from(0..0));
         }
+        self.damage_host_of_shadow_root(node_id, parent_is_in_doc);
 
+        for &child_id in &children {
+            self.detach_from_slots(child_id, node_id);
+        }
         for child_id in children {
             self.process_removed_subtree(child_id);
             let _ = self.doc.drop_node_ignoring_parent(child_id);
             if parent_is_in_doc {
                 devtools!(
                     self,
-                    MutationRecord::NodeRemoved(NodeRemoved {
+                    DevtoolsRecord::NodeRemoved(NodeRemoved {
                         parent_id: node_id,
                         node_id: child_id,
                     })
@@ -839,6 +892,11 @@ impl DocumentMutator<'_> {
     /// only need restyling where its selector flags record a selector that depends on them.
     fn restyle_for_child_list_change(&mut self, parent_id: NodeId, changed: Range<usize>) {
         let parent = &self.doc.nodes[parent_id];
+        // A shadow root has no style or selector flags of its own: its host is restyled
+        // instead (`damage_host_of_shadow_root`, which every caller runs).
+        if parent.is_shadow_root() {
+            return;
+        }
         let flags = parent.selector_flags().get();
         let mut hint = RestyleHint::empty();
         if flags.intersects(
@@ -976,6 +1034,7 @@ impl DocumentMutator<'_> {
             let Some(old_parent_id) = child.parent.take() else {
                 continue;
             };
+            self.detach_from_slots(child_id, old_parent_id);
             self.doc.record_mutation(|doc| {
                 let (previous_sibling, next_sibling) = doc.siblings_of(old_parent_id, child_id);
                 MutationRecord::ChildList {
@@ -996,13 +1055,14 @@ impl DocumentMutator<'_> {
                 self.restyle_for_child_list_change(old_parent_id, Range::from(index..index));
                 devtools!(
                     self,
-                    MutationRecord::NodeRemoved(NodeRemoved {
+                    DevtoolsRecord::NodeRemoved(NodeRemoved {
                         parent_id: old_parent_id,
                         node_id: child_id,
                     })
                 );
             }
 
+            self.damage_host_of_shadow_root(old_parent_id, child_was_in_doc);
             self.maybe_record_node(old_parent_id);
         }
 
@@ -1017,6 +1077,8 @@ impl DocumentMutator<'_> {
             );
         }
 
+        self.damage_host_of_shadow_root(parent_id, new_parent_is_in_document);
+        self.note_children_added(parent_id, child_ids);
         if let (Some(&first), Some(&last)) = (child_ids.first(), child_ids.last()) {
             self.doc.record_mutation(|doc| MutationRecord::ChildList {
                 target: parent_id,
@@ -1039,7 +1101,7 @@ impl DocumentMutator<'_> {
             if new_parent_is_in_document {
                 devtools!(
                     self,
-                    MutationRecord::NodeInserted(NodeInserted {
+                    DevtoolsRecord::NodeInserted(NodeInserted {
                         parent_id,
                         node_id: child_id,
                         previous_sibling_id: self.devtools_previous_sibling(parent_id, child_id),
@@ -1247,14 +1309,24 @@ impl<'doc> DocumentMutator<'doc> {
             self.doc.shell_provider.set_window_title(title);
         }
 
-        // Add/Update inline stylesheets (<style> elements)
+        // Add/Update inline stylesheets (<style> elements). Only connected ones apply: a
+        // detached `<style>` is processed when it is inserted.
         for id in self.style_nodes.drain() {
-            self.doc.process_style_element(id);
+            if self
+                .doc
+                .get_node(id)
+                .is_some_and(|node| node.flags.is_in_document())
+            {
+                self.doc.process_style_element(id);
+            }
         }
 
         for id in self.form_nodes.drain() {
             self.doc.reset_form_owner(id);
         }
+
+        // Last, as the changes above (and any shadow-tree change) may move slottables.
+        self.doc.assign_slots();
 
         #[cfg(feature = "autofocus")]
         if let Some(node_id) = self.node_to_autofocus.take() {
@@ -1301,127 +1373,137 @@ impl<'doc> DocumentMutator<'doc> {
     }
 
     fn process_added_subtree(&mut self, node_id: NodeId) {
-        self.doc.iter_subtree_mut(node_id, |node_id, doc| {
-            let node = &mut doc.nodes[node_id];
-            node.flags.set(NodeFlags::IS_IN_DOCUMENT, true);
-            node.insert_damage(ALL_DAMAGE);
+        let start_in_shadow_tree = self.doc.tree_shadow_root(node_id).is_some();
+        self.doc
+            .iter_shadow_including_subtree_mut(node_id, |node_id, doc, in_shadow_tree| {
+                let node = &mut doc.nodes[node_id];
+                node.flags.set(NodeFlags::IS_IN_DOCUMENT, true);
+                node.insert_damage(ALL_DAMAGE);
 
-            // If the node has an "id" attribute, store it in the ID map.
-            if let Some(id_attr) = node.attr(local_name!("id")).map(ToString::to_string) {
-                doc.add_to_id_map(&id_attr, node_id);
-            }
-
-            let node = &mut doc.nodes[node_id];
-            let NodeData::Element(ref mut element) = node.data else {
-                return;
-            };
-
-            // Custom widgets replace the element's built-in tag-specific behaviour
-            #[cfg(feature = "custom-widget")]
-            let has_custom_widget = element.custom_widget_data().is_some();
-            #[cfg(not(feature = "custom-widget"))]
-            let has_custom_widget = false;
-
-            // Custom post-processing by element tag name
-            let tag = element.name.local.as_ref();
-            match tag {
-                "title" => self.title_node = Some(node_id),
-                "style" => {
-                    self.style_nodes.insert(node_id);
+                // If the node has an "id" attribute, store it in the ID map. Shadow trees
+                // keep their ids to themselves: `getElementById` doesn't see into them.
+                if !(start_in_shadow_tree || in_shadow_tree) {
+                    if let Some(id_attr) = node.attr(local_name!("id")).map(ToString::to_string) {
+                        doc.add_to_id_map(&id_attr, node_id);
+                    }
                 }
-                _ if has_custom_widget => {}
-                "link" => self.eager_op_queue.push(SpecialOp::LoadStylesheet(node_id)),
-                "img" => self.eager_op_queue.push(SpecialOp::LoadImage(node_id)),
-                "image" | "feImage" if cfg!(feature = "svg") && element.name.ns == ns!(svg) => {
-                    self.eager_op_queue.push(SpecialOp::LoadImage(node_id))
-                }
-                "iframe" => self.eager_op_queue.push(SpecialOp::LoadIframe(node_id)),
-                "canvas" => self
-                    .eager_op_queue
-                    .push(SpecialOp::LoadCustomPaintSource(node_id)),
-                "button" | "fieldset" | "input" | "select" | "textarea" | "object" | "output" => {
-                    self.eager_op_queue
-                        .push(SpecialOp::ProcessButtonInput(node_id));
-                    self.form_nodes.insert(node_id);
-                }
-                _ => {}
-            }
 
-            #[cfg(feature = "autofocus")]
-            if node.is_focussable() {
-                if let NodeData::Element(ref element) = node.data {
-                    // `autofocus` is a boolean attribute, so presence alone enables it
-                    // (`<input autofocus>`). "false" is still ignored, because Dioxus
-                    // writes `autofocus: false` as the string "false".
-                    if let Some(value) = element.attr(local_name!("autofocus")) {
-                        if value != "false" {
-                            self.node_to_autofocus = Some(node_id);
+                let node = &mut doc.nodes[node_id];
+                let NodeData::Element(ref mut element) = node.data else {
+                    return;
+                };
+
+                // Custom widgets replace the element's built-in tag-specific behaviour
+                #[cfg(feature = "custom-widget")]
+                let has_custom_widget = element.custom_widget_data().is_some();
+                #[cfg(not(feature = "custom-widget"))]
+                let has_custom_widget = false;
+
+                // Custom post-processing by element tag name
+                let tag = element.name.local.as_ref();
+                match tag {
+                    "title" => self.title_node = Some(node_id),
+                    "style" => {
+                        self.style_nodes.insert(node_id);
+                    }
+                    _ if has_custom_widget => {}
+                    "link" => self.eager_op_queue.push(SpecialOp::LoadStylesheet(node_id)),
+                    "img" => self.eager_op_queue.push(SpecialOp::LoadImage(node_id)),
+                    "image" | "feImage" if cfg!(feature = "svg") && element.name.ns == ns!(svg) => {
+                        self.eager_op_queue.push(SpecialOp::LoadImage(node_id))
+                    }
+                    "iframe" => self.eager_op_queue.push(SpecialOp::LoadIframe(node_id)),
+                    "canvas" => self
+                        .eager_op_queue
+                        .push(SpecialOp::LoadCustomPaintSource(node_id)),
+                    "button" | "fieldset" | "input" | "select" | "textarea" | "object"
+                    | "output" => {
+                        self.eager_op_queue
+                            .push(SpecialOp::ProcessButtonInput(node_id));
+                        self.form_nodes.insert(node_id);
+                    }
+                    _ => {}
+                }
+
+                #[cfg(feature = "autofocus")]
+                if node.is_focussable() {
+                    if let NodeData::Element(ref element) = node.data {
+                        // `autofocus` is a boolean attribute, so presence alone enables it
+                        // (`<input autofocus>`). "false" is still ignored, because Dioxus
+                        // writes `autofocus: false` as the string "false".
+                        if let Some(value) = element.attr(local_name!("autofocus")) {
+                            if value != "false" {
+                                self.node_to_autofocus = Some(node_id);
+                            }
                         }
                     }
                 }
-            }
-        });
+            });
 
         self.flush_eager_ops();
     }
 
     fn process_removed_subtree(&mut self, node_id: NodeId) {
-        self.doc.iter_subtree_mut(node_id, |node_id, doc| {
-            doc.reset_node_scroll_state(node_id);
-            doc.nodes[node_id]
-                .flags
-                .set(NodeFlags::IS_IN_DOCUMENT, false);
+        let start_in_shadow_tree = self.doc.tree_shadow_root(node_id).is_some();
+        self.doc
+            .iter_shadow_including_subtree_mut(node_id, |node_id, doc, in_shadow_tree| {
+                doc.reset_node_scroll_state(node_id);
+                doc.nodes[node_id]
+                    .flags
+                    .set(NodeFlags::IS_IN_DOCUMENT, false);
 
-            // Clear any interaction state that references this node, running
-            // the usual teardown steps (unhover/unactive the surviving
-            // ancestor chain, IME disable on blur of a focused input).
-            doc.clear_interaction_state_for_removed_node(node_id);
+                // Clear any interaction state that references this node, running
+                // the usual teardown steps (unhover/unactive the surviving
+                // ancestor chain, IME disable on blur of a focused input).
+                doc.clear_interaction_state_for_removed_node(node_id);
 
-            let node = &mut doc.nodes[node_id];
+                let node = &mut doc.nodes[node_id];
 
-            // Remove any snapshot for this node to prevent stale snapshot references
-            // during style invalidation.
-            if node.has_snapshot() {
-                let opaque_id = node.opaque();
-                doc.snapshots.remove(&opaque_id);
-                node.set_has_snapshot(false);
-            }
-
-            // If the node has an "id" attribute remove it from the ID map.
-            if let Some(id_attr) = node.attr(local_name!("id")).map(ToString::to_string) {
-                doc.remove_from_id_map(&id_attr, node_id);
-            }
-
-            let node = &mut doc.nodes[node_id];
-            let NodeData::Element(ref mut element) = node.data else {
-                return;
-            };
-
-            match &element.special_data {
-                SpecialElementData::SubDocument(_) => {
-                    self.eager_op_queue
-                        .push(SpecialOp::UnloadSubDocument(node_id));
+                // Remove any snapshot for this node to prevent stale snapshot references
+                // during style invalidation.
+                if node.has_snapshot() {
+                    let opaque_id = node.opaque();
+                    doc.snapshots.remove(&opaque_id);
+                    node.set_has_snapshot(false);
                 }
-                #[cfg(feature = "custom-widget")]
-                SpecialElementData::CustomWidget(_) => {
-                    self.eager_op_queue
-                        .push(SpecialOp::UnloadCustomWidget(node_id));
+
+                // If the node has an "id" attribute remove it from the ID map.
+                if !(start_in_shadow_tree || in_shadow_tree) {
+                    if let Some(id_attr) = node.attr(local_name!("id")).map(ToString::to_string) {
+                        doc.remove_from_id_map(&id_attr, node_id);
+                    }
                 }
-                SpecialElementData::Stylesheet(_) => self
-                    .eager_op_queue
-                    .push(SpecialOp::UnloadStylesheet(node_id)),
-                SpecialElementData::Image(_) => {}
-                SpecialElementData::Canvas(_) => {
-                    self.recompute_is_animating = true;
+
+                let node = &mut doc.nodes[node_id];
+                let NodeData::Element(ref mut element) = node.data else {
+                    return;
+                };
+
+                match &element.special_data {
+                    SpecialElementData::SubDocument(_) => {
+                        self.eager_op_queue
+                            .push(SpecialOp::UnloadSubDocument(node_id));
+                    }
+                    #[cfg(feature = "custom-widget")]
+                    SpecialElementData::CustomWidget(_) => {
+                        self.eager_op_queue
+                            .push(SpecialOp::UnloadCustomWidget(node_id));
+                    }
+                    SpecialElementData::Stylesheet(_) => self
+                        .eager_op_queue
+                        .push(SpecialOp::UnloadStylesheet(node_id)),
+                    SpecialElementData::Image(_) => {}
+                    SpecialElementData::Canvas(_) => {
+                        self.recompute_is_animating = true;
+                    }
+                    SpecialElementData::TableRoot(_) => {}
+                    SpecialElementData::TextInput(_) => {}
+                    SpecialElementData::CheckboxInput(_) => {}
+                    #[cfg(feature = "file-input")]
+                    SpecialElementData::FileInput(_) => {}
+                    SpecialElementData::None => {}
                 }
-                SpecialElementData::TableRoot(_) => {}
-                SpecialElementData::TextInput(_) => {}
-                SpecialElementData::CheckboxInput(_) => {}
-                #[cfg(feature = "file-input")]
-                SpecialElementData::FileInput(_) => {}
-                SpecialElementData::None => {}
-            }
-        });
+            });
 
         self.flush_eager_ops();
     }
@@ -1527,6 +1609,9 @@ impl<'doc> DocumentMutator<'doc> {
             }
         };
 
+        if self.doc.remove_shadow_stylesheet(node_id) {
+            return;
+        }
         let guard = self.doc.guard.read();
         self.doc.stylist.remove_stylesheet(stylesheet, &guard);
         self.doc
@@ -2183,22 +2268,22 @@ mod test {
         }
 
         let inserted = |parent_id, node_id, previous_sibling_id| {
-            MutationRecord::NodeInserted(NodeInserted {
+            DevtoolsRecord::NodeInserted(NodeInserted {
                 parent_id,
                 node_id,
                 previous_sibling_id,
             })
         };
         let removed =
-            |parent_id, node_id| MutationRecord::NodeRemoved(NodeRemoved { parent_id, node_id });
+            |parent_id, node_id| DevtoolsRecord::NodeRemoved(NodeRemoved { parent_id, node_id });
         let attr_changed = |node_id, name: &str| {
-            MutationRecord::AttributeChanged(AttributeChanged {
+            DevtoolsRecord::AttributeChanged(AttributeChanged {
                 node_id,
                 name: name.into(),
             })
         };
         let text_changed =
-            |node_id| MutationRecord::CharacterDataChanged(CharacterDataChanged { node_id });
+            |node_id| DevtoolsRecord::CharacterDataChanged(CharacterDataChanged { node_id });
 
         let recorder = Arc::new(Recorder::default());
         let mut document = BaseDocument::new(DocumentConfig {

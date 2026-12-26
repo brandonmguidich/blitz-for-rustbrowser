@@ -434,6 +434,16 @@ pub struct BaseDocument {
     /// the style traversal and by pseudo-element box construction).
     pub(crate) pending_style_image_nodes: Vec<NodeId>,
 
+    /// Every shadow root node in the slab (attached or not).
+    pub(crate) shadow_roots: HashSet<NodeId>,
+    /// Shadow roots whose slot assignment or stylesheets must be flushed.
+    pub(crate) dirty_shadow_roots: HashSet<NodeId>,
+    /// Slots whose assigned nodes changed, for `slotchange` (see
+    /// [`BaseDocument::take_slotchange_slots`]).
+    pub(crate) pending_slotchange: Vec<NodeId>,
+    /// The shadow root each shadow-tree `<style>`/`<link>` node's sheet was added to.
+    pub(crate) shadow_sheet_owners: HashMap<NodeId, NodeId>,
+
     // Tracks in-flight "critical" resources (e.g. stylesheets linked from the `<head>`),
     // keyed by request id
     pub(crate) pending_critical_resources: HashSet<usize>,
@@ -620,6 +630,10 @@ impl BaseDocument {
             image_cache: HashMap::new(),
             pending_images: HashMap::new(),
             pending_style_image_nodes: Vec::new(),
+            shadow_roots: HashSet::new(),
+            dirty_shadow_roots: HashSet::new(),
+            pending_slotchange: Vec::new(),
+            shadow_sheet_owners: HashMap::new(),
             pending_critical_resources: HashSet::new(),
             stylesheets_block_rendering: true,
             mutation_records: None,
@@ -1466,6 +1480,13 @@ impl BaseDocument {
             for &child in &node.children {
                 self.drop_node_ignoring_parent_with(child, on_drop);
             }
+            if let Some(root_id) = node.shadow_root() {
+                self.drop_node_ignoring_parent_with(root_id, on_drop);
+            }
+            if node.is_shadow_root() {
+                self.shadow_roots.remove(&node_id);
+                self.dirty_shadow_roots.remove(&node_id);
+            }
 
             // Anonymous blocks live only in the slab, so deallocate the ones this
             // node owns rather than leaking them.
@@ -1695,11 +1716,25 @@ impl BaseDocument {
         }) {
             self.set_stylesheet_media(&stylesheet, &media.value);
         }
-        let old = self.nodes_to_stylesheet.insert(node_id, stylesheet.clone());
-        self.stylesheet_generation += 1;
+        let in_shadow_tree = self.tree_shadow_root(node_id).is_some();
+        if in_shadow_tree {
+            // The node may have moved in from the document (or have been processed while
+            // detached, which adds to the document): its sheet no longer applies there.
+            if let Some(old) = self.nodes_to_stylesheet.remove(&node_id) {
+                self.stylesheet_generation += 1;
+                self.stylist.remove_stylesheet(old, &self.guard.read());
+                self.stylist
+                    .force_stylesheet_origins_dirty(style::stylesheets::OriginSet::all());
+            }
+        } else {
+            // ... or moved out of a shadow tree.
+            self.remove_shadow_stylesheet(node_id);
+            let old = self.nodes_to_stylesheet.insert(node_id, stylesheet.clone());
+            self.stylesheet_generation += 1;
 
-        if let Some(old) = old {
-            self.stylist.remove_stylesheet(old, &self.guard.read())
+            if let Some(old) = old {
+                self.stylist.remove_stylesheet(old, &self.guard.read())
+            }
         }
 
         // Fetch @font-face fonts
@@ -1717,6 +1752,12 @@ impl BaseDocument {
         // Store data on element
         let element = &mut self.nodes[node_id].element_data_mut().unwrap();
         element.special_data = SpecialElementData::Stylesheet(stylesheet.clone());
+
+        // A sheet inside a shadow tree applies to that tree only.
+        if let Some(root_id) = self.tree_shadow_root(node_id) {
+            self.add_shadow_stylesheet(root_id, node_id, stylesheet);
+            return;
+        }
 
         // TODO: Nodes could potentially get reused so ordering by node_id might be wrong.
         let insertion_point = self
@@ -2992,6 +3033,7 @@ impl BaseDocument {
                 self.frame_time,
             );
         }
+        self.invalidate_shadow_styles();
 
         // Text is shaped at a specific scale factor, so cached inline layouts
         // must be invalidated when the scale changes, as must every node's
@@ -3236,6 +3278,10 @@ impl BaseDocument {
     /// their `offsetParent` is resolved from the containing inline root.
     pub fn offset_rect(&self, node_id: NodeId) -> Option<BoundingRect> {
         let node = self.get_node(node_id)?;
+        // Documents and shadow roots have no box of their own.
+        if node.is_shadow_root() {
+            return None;
+        }
 
         // Nodes with their own layout box: use it directly
         let Some(rects) = self.inline_fragment_rects(node_id) else {

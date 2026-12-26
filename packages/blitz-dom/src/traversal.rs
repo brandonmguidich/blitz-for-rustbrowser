@@ -3,15 +3,70 @@ use std::cmp::Ordering;
 
 use crate::{BaseDocument, Node};
 
-macro_rules! iter_children_and_pseudos {
-    ($node_expr:expr, $cb:expr) => {{
-        // Load node
-        let node = &mut $node_expr;
+/// Where a node's flat-tree children ([`Node::flat_children`]) are stored: a shadow
+/// host's in its shadow root's `children`, a slot's in its `assigned_nodes` (when any
+/// are assigned), anyone else's in its own `children`.
+///
+/// Layout code takes a children list out of the tree while it walks it (so that it can
+/// mutate the tree at the same time) and puts it back afterwards; this names the list.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum FlatChildren {
+    /// The `children` of this node.
+    Children(NodeId),
+    /// The `assigned_nodes` of this slot.
+    Assigned(NodeId),
+}
 
-        // Copy before, after, and take children
-        let before = node.before();
-        let after = node.after();
-        let children = core::mem::take(&mut node.children);
+impl FlatChildren {
+    /// The list holding `node_id`'s flat-tree children.
+    #[inline]
+    pub(crate) fn of(nodes: &crate::NodeTree, node_id: NodeId) -> Self {
+        if let Some(element) = nodes[node_id].element_data() {
+            if let Some(root_id) = element.shadow_root {
+                return Self::Children(root_id);
+            }
+            if !element.assigned_nodes.is_empty() {
+                return Self::Assigned(node_id);
+            }
+        }
+        Self::Children(node_id)
+    }
+
+    /// Take the list out of the tree. Put it back with [`FlatChildren::restore`].
+    #[inline]
+    pub(crate) fn take(self, nodes: &mut crate::NodeTree) -> thin_vec::ThinVec<NodeId> {
+        match self {
+            Self::Children(id) => core::mem::take(&mut nodes[id].children),
+            Self::Assigned(id) => nodes[id]
+                .element_data_mut()
+                .map(|element| core::mem::take(&mut element.assigned_nodes))
+                .unwrap_or_default(),
+        }
+    }
+
+    /// Put back a list taken with [`FlatChildren::take`].
+    #[inline]
+    pub(crate) fn restore(self, nodes: &mut crate::NodeTree, list: thin_vec::ThinVec<NodeId>) {
+        match self {
+            Self::Children(id) => nodes[id].children = list,
+            Self::Assigned(id) => {
+                if let Some(element) = nodes[id].element_data_mut() {
+                    element.assigned_nodes = list;
+                }
+            }
+        }
+    }
+}
+
+/// Call `$cb` with each flat-tree child of `$node_id` in `$nodes` (a `NodeTree`), with the
+/// node's `::before` first and `::after` last, and the child list taken out of the tree
+/// meanwhile so that `$cb` may mutate it.
+macro_rules! iter_children_and_pseudos {
+    ($nodes:expr, $node_id:expr, $cb:expr) => {{
+        let before = $nodes[$node_id].before();
+        let after = $nodes[$node_id].after();
+        let list = $crate::traversal::FlatChildren::of(&$nodes, $node_id);
+        let children = list.take(&mut $nodes);
 
         if let Some(before) = before {
             $cb(before)
@@ -23,8 +78,7 @@ macro_rules! iter_children_and_pseudos {
             $cb(after)
         }
 
-        // Reload node and put children back
-        $node_expr.children = children;
+        list.restore(&mut $nodes, children);
     }};
 }
 pub(crate) use iter_children_and_pseudos;
@@ -86,14 +140,28 @@ impl Iterator for AncestorTraverser<'_> {
 }
 
 impl BaseDocument {
-    /// Collect the nodes into a chain by traversing upwards
+    /// Collect the nodes into a chain by traversing upwards: the node, then the elements
+    /// an event dispatched at it reaches, nearest first (see [`BaseDocument::event_parent`]).
     pub fn node_chain(&self, node_id: NodeId) -> Vec<NodeId> {
         let mut chain = Vec::with_capacity(16);
         chain.push(node_id);
-        chain.extend(
-            AncestorTraverser::new(self, node_id).filter(|id| self.nodes[*id].is_element()),
-        );
+        let mut current = node_id;
+        while let Some(parent_id) = self.event_parent(current) {
+            if self.nodes[parent_id].is_element() {
+                chain.push(parent_id);
+            }
+            current = parent_id;
+        }
         chain
+    }
+
+    /// The node an event goes to after `node_id` (the DOM standard's "get the parent" for
+    /// a composed event): a slotted node's slot, a shadow root's host, or else the parent.
+    pub fn event_parent(&self, node_id: NodeId) -> Option<NodeId> {
+        let node = self.get_node(node_id)?;
+        node.assigned_slot
+            .or(node.parent)
+            .or_else(|| node.shadow_root_data().map(|data| data.host))
     }
 
     pub fn visit<F>(&self, mut visit: F)
@@ -123,16 +191,20 @@ impl BaseDocument {
         }
     }
 
+    /// Call `cb` with each of the node's children in the flat tree
+    /// ([`Node::flat_children`]), which is the tree that is laid out and painted. The
+    /// list is taken out of the tree meanwhile, so `cb` may mutate the document.
     pub fn iter_children_mut(
         &mut self,
         node_id: NodeId,
         mut cb: impl FnMut(NodeId, &mut BaseDocument),
     ) {
-        let children = std::mem::take(&mut self.nodes[node_id].children);
+        let list = FlatChildren::of(&self.nodes, node_id);
+        let children = list.take(&mut self.nodes);
         for child_id in children.iter().cloned() {
             cb(child_id, self);
         }
-        self.nodes[node_id].children = children;
+        list.restore(&mut self.nodes, children);
     }
 
     pub fn iter_subtree_mut(
@@ -151,6 +223,35 @@ impl BaseDocument {
             for child_id in children.iter().cloned() {
                 cb(child_id, doc);
                 iter_subtree_mut_inner(doc, child_id, cb);
+            }
+            doc.nodes[node_id].children = children;
+        }
+    }
+
+    /// Like [`BaseDocument::iter_subtree_mut`], but descending into the shadow trees of
+    /// hosts in the subtree too (each host's shadow root, then its children). `cb` is
+    /// told whether a node is inside one of those shadow trees.
+    pub fn iter_shadow_including_subtree_mut(
+        &mut self,
+        node_id: NodeId,
+        mut cb: impl FnMut(NodeId, &mut BaseDocument, bool),
+    ) {
+        cb(node_id, self, false);
+        inner(self, node_id, false, &mut cb);
+        fn inner(
+            doc: &mut BaseDocument,
+            node_id: NodeId,
+            in_shadow_tree: bool,
+            cb: &mut impl FnMut(NodeId, &mut BaseDocument, bool),
+        ) {
+            if let Some(root_id) = doc.nodes[node_id].shadow_root() {
+                cb(root_id, doc, true);
+                inner(doc, root_id, true, cb);
+            }
+            let children = std::mem::take(&mut doc.nodes[node_id].children);
+            for child_id in children.iter().cloned() {
+                cb(child_id, doc, in_shadow_tree);
+                inner(doc, child_id, in_shadow_tree, cb);
             }
             doc.nodes[node_id].children = children;
         }

@@ -38,6 +38,9 @@ impl crate::document::BaseDocument {
     pub fn resolve_stylist(&mut self, now: f64) {
         style::thread_state::enter(ThreadState::LAYOUT);
 
+        // Shadow trees' slots and stylesheets first: both decide what is styled below.
+        self.flush_shadow_styles();
+
         let guard = &self.guard;
         let author = guard.read();
         let ua_or_user = guard.read();

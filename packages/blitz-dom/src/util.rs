@@ -114,6 +114,8 @@ pub fn walk_tree(indent: usize, node: &Node) {
 
         NodeData::Comment { .. } => println!("<!-- COMMENT {id} -->"),
 
+        NodeData::ShadowRoot(_) => println!("#shadow-root {id}"),
+
         NodeData::AnonymousBlock(_) => println!("{id} AnonymousBlock"),
 
         NodeData::Element(data) => {

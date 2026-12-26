@@ -34,6 +34,9 @@
         globalThis.Window = makeInterface("Window", windowProto);
     }
 
+    globalThis.ShadowRoot = makeInterface("ShadowRoot", globalThis.__blitzShadowRootProto);
+    delete globalThis.__blitzShadowRootProto;
+
     for (const name of [
         "EventTarget", "CharacterData", "Text", "Comment", "DocumentFragment",
         "HTMLInputElement", "HTMLTextAreaElement", "HTMLSelectElement",

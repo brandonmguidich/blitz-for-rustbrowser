@@ -58,21 +58,9 @@ impl FlatChildren {
     }
 }
 
-/// Call `$cb` with each flat-tree child of `$node_id` in `$nodes` (a `NodeTree`), with
-/// the child list taken out of the tree meanwhile so that `$cb` may mutate it.
-macro_rules! iter_children {
-    ($nodes:expr, $node_id:expr, $cb:expr) => {{
-        let list = $crate::traversal::FlatChildren::of(&$nodes, $node_id);
-        let children = list.take(&mut $nodes);
-        for child_id in children.iter().copied() {
-            $cb(child_id)
-        }
-        list.restore(&mut $nodes, children);
-    }};
-}
-pub(crate) use iter_children;
-
-/// Like [`iter_children!`], with the node's `::before` first and `::after` last.
+/// Call `$cb` with each flat-tree child of `$node_id` in `$nodes` (a `NodeTree`), with the
+/// node's `::before` first and `::after` last, and the child list taken out of the tree
+/// meanwhile so that `$cb` may mutate it.
 macro_rules! iter_children_and_pseudos {
     ($nodes:expr, $node_id:expr, $cb:expr) => {{
         let before = $nodes[$node_id].before();
@@ -96,7 +84,7 @@ macro_rules! iter_children_and_pseudos {
 pub(crate) use iter_children_and_pseudos;
 
 #[derive(Clone)]
-/// An pre-order tree traverser for a [BaseDocument](crate::document::BaseDocument).
+/// An pre-order tree traverser for a [BaseDocument].
 pub struct TreeTraverser<'a> {
     doc: &'a BaseDocument,
     stack: Vec<NodeId>,
@@ -127,7 +115,7 @@ impl Iterator for TreeTraverser<'_> {
 }
 
 #[derive(Clone)]
-/// An ancestor traverser for a [BaseDocument](crate::document::BaseDocument).
+/// An ancestor traverser for a [BaseDocument].
 pub struct AncestorTraverser<'a> {
     doc: &'a BaseDocument,
     current: NodeId,
@@ -394,7 +382,9 @@ impl BaseDocument {
                 break;
             }
             ancestors.push(id);
-            maybe_id = node.parent;
+            // The flat tree, so that `:hover`, `:active` and `:focus-within` reach the host
+            // of a shadow tree and the slot of a slotted node.
+            maybe_id = node.flat_parent();
         }
         ancestors.reverse();
         ancestors
@@ -450,6 +440,16 @@ impl BaseDocument {
         let parent_id = chain_a[common_depth - 1];
         let parent = &self.nodes[parent_id];
 
+        // Pseudo-element nodes are not in `parent.children`, so the sibling scan below
+        // cannot find them. In box order, ::before comes before all of the children of
+        // the parent, and ::after comes after them.
+        if parent.before() == Some(divergent_a) || parent.after() == Some(divergent_b) {
+            return Ordering::Less;
+        }
+        if parent.after() == Some(divergent_a) || parent.before() == Some(divergent_b) {
+            return Ordering::Greater;
+        }
+
         for &child_id in &parent.children {
             if child_id == divergent_a {
                 return Ordering::Less;
@@ -461,6 +461,22 @@ impl BaseDocument {
 
         // Should not reach here if tree is well-formed
         Ordering::Equal
+    }
+
+    /// The index of a node and of each of its ancestors among their siblings, root first.
+    /// Comparing these compares the document order of the nodes, so they make a sort key
+    /// where [`compare_document_order`](Self::compare_document_order) would be called
+    /// many times.
+    pub(crate) fn tree_path(&self, node_id: NodeId) -> Vec<usize> {
+        let mut path = Vec::with_capacity(16);
+        let mut node = &self.nodes[node_id];
+        while let Some(parent_id) = node.parent {
+            let parent = &self.nodes[parent_id];
+            path.push(parent.index_of_child(node.id).unwrap_or(usize::MAX));
+            node = parent;
+        }
+        path.reverse();
+        path
     }
 
     /// Build ancestor chain from root to node (inclusive), ordered [root, ..., node].

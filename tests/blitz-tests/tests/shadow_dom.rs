@@ -3,8 +3,9 @@
 //! `::slotted()`).
 
 use blitz_dom::node::{ShadowRootInit, ShadowRootMode, SlotAssignmentMode};
-use blitz_dom::{BaseDocument, DocumentConfig, NodeId, qual_name};
+use blitz_dom::{BaseDocument, CopyStyleGetters, DocumentConfig, NodeId, qual_name};
 use blitz_html::{HtmlDocument, HtmlProvider};
+use blitz_traits::events::DomEventData;
 use blitz_traits::shell::{ColorScheme, Viewport};
 use std::sync::Arc;
 use style::color::AbsoluteColor;
@@ -18,7 +19,7 @@ fn layout_doc(html: &str) -> HtmlDocument {
             ..Default::default()
         },
     );
-    doc.resolve(0.0);
+    doc.resolve_at_frame_time();
     doc
 }
 
@@ -204,7 +205,7 @@ fn script_made_shadow_trees_and_slot_changes_update_layout() {
         mutator.append_children(root, &[slot]);
         slot
     };
-    doc.resolve(0.0);
+    doc.resolve_at_frame_time();
     assert_eq!(
         y(&doc, "after"),
         10.0,
@@ -222,12 +223,12 @@ fn script_made_shadow_trees_and_slot_changes_update_layout() {
 
     let b = find(&doc, "b");
     doc.mutate().clear_attribute(b, qual_name!("slot"));
-    doc.resolve(0.0);
+    doc.resolve_at_frame_time();
     assert_eq!(y(&doc, "after"), 30.0, "b moved to the default slot");
     assert_eq!(y(&doc, "b"), 10.0);
 
     doc.mutate().remove_node(slot);
-    doc.resolve(0.0);
+    doc.resolve_at_frame_time();
     assert_eq!(
         y(&doc, "after"),
         0.0,
@@ -265,7 +266,7 @@ fn removing_a_host_child_unassigns_it() {
     assert_eq!(assigned(&doc).len(), 2);
     assert!(!assigned(&doc).contains(&a));
     assert_eq!(doc.take_slotchange_slots(), vec![slot]);
-    doc.resolve(0.0);
+    doc.resolve_at_frame_time();
     assert_eq!(y(&doc, "after"), 0.0);
 }
 
@@ -326,7 +327,7 @@ fn cssom_changes_to_a_shadow_trees_sheet_restyle_that_tree() {
     );
     doc.stylesheet_insert_rule(style, &[], "p { color: rgb(0, 128, 0) }", 0)
         .unwrap();
-    doc.resolve(0.0);
+    doc.resolve_at_frame_time();
     assert_eq!(color(&doc, "inner"), GREEN());
     assert_eq!(
         doc.shadow_stylesheet_owner_nodes(doc.shadow_root_of(find(&doc, "host")).unwrap()),
@@ -356,7 +357,7 @@ fn an_adopted_sheet_is_shared_by_every_root_and_its_changes_reach_them_all() {
     for root in roots {
         doc.set_adopted_stylesheets(Some(root), &[owner]);
     }
-    doc.resolve(0.0);
+    doc.resolve_at_frame_time();
     assert_eq!(color(&doc, "p1"), RED());
     assert_eq!(color(&doc, "p2"), RED());
     assert_eq!(
@@ -373,13 +374,13 @@ fn an_adopted_sheet_is_shared_by_every_root_and_its_changes_reach_them_all() {
     doc.set_constructed_stylesheet(owner, sheet);
     doc.stylesheet_insert_rule(owner, &[], "p { color: rgb(0, 128, 0) }", 1)
         .unwrap();
-    doc.resolve(0.0);
+    doc.resolve_at_frame_time();
     assert_eq!(color(&doc, "p1"), GREEN());
     assert_eq!(color(&doc, "p2"), GREEN());
 
     doc.set_adopted_stylesheets(Some(roots[0]), &[]);
     doc.set_adopted_stylesheets(None, &[owner]);
-    doc.resolve(0.0);
+    doc.resolve_at_frame_time();
     assert_eq!(
         color(&doc, "p1"),
         BLACK(),
@@ -433,12 +434,12 @@ fn manual_slot_assignment_follows_assign_calls() {
             .assigned_nodes
             .to_vec()
     };
-    doc.resolve(0.0);
+    doc.resolve_at_frame_time();
     assert_eq!(y(&doc, "after"), 0.0, "nothing is assigned by name");
 
     // The order of the arguments wins over tree order.
     doc.mutate().assign_slot_manually(first, &[b, a, b]);
-    doc.resolve(0.0);
+    doc.resolve_at_frame_time();
     assert_eq!(assigned(&doc, first), vec![b, a]);
     assert_eq!(y(&doc, "after"), 30.0);
     assert_eq!(y(&doc, "a"), 20.0, "a renders after b");
@@ -446,7 +447,7 @@ fn manual_slot_assignment_follows_assign_calls() {
 
     // Assigning a node to another slot takes it from the first.
     doc.mutate().assign_slot_manually(second, &[a]);
-    doc.resolve(0.0);
+    doc.resolve_at_frame_time();
     assert_eq!(assigned(&doc, first), vec![b]);
     assert_eq!(assigned(&doc, second), vec![a]);
     assert_eq!(
@@ -456,7 +457,7 @@ fn manual_slot_assignment_follows_assign_calls() {
     );
 
     doc.mutate().assign_slot_manually(first, &[]);
-    doc.resolve(0.0);
+    doc.resolve_at_frame_time();
     assert_eq!(y(&doc, "after"), 10.0, "only a is still assigned");
     assert_eq!(doc.get_node(b).unwrap().assigned_slot, None);
 }
@@ -490,7 +491,7 @@ fn part_rules_reach_into_shadow_trees_through_exportparts() {
         .set_attribute(plain, qual_name!("part"), "label");
     doc.mutate()
         .set_attribute(inner, qual_name!("exportparts"), "hidden: renamed");
-    doc.resolve(0.0);
+    doc.resolve_at_frame_time();
     assert_eq!(color(&doc, "plain"), GREEN());
     assert_eq!(color(&doc, "deep"), BLACK());
     assert_eq!(color(&doc, "hidden"), GREEN());
@@ -516,7 +517,7 @@ fn focus_is_delegated_into_the_shadow_tree_and_shows_on_the_host() {
 
     assert!(doc.set_focus_to(host));
     assert_eq!(doc.get_focussed_node_id(), Some(first));
-    doc.resolve(0.0);
+    doc.resolve_at_frame_time();
     assert_eq!(color(&doc, "host"), GREEN(), "the host matches :focus");
     // Each tree sees the focus at its own depth.
     assert_eq!(doc.active_element_in(None), Some(host));
@@ -548,15 +549,15 @@ fn focus_is_delegated_into_the_shadow_tree_and_shows_on_the_host() {
     assert_eq!(doc.focus_prev_node(), Some(id(&doc, "after")));
     assert_eq!(doc.focus_prev_node(), Some(id(&doc, "other")));
 
-    doc.resolve(0.0);
+    doc.resolve_at_frame_time();
     assert_eq!(color(&doc, "host"), BLACK(), "focus left the host's tree");
 
     // Removing the focussed element takes `:focus` off its hosts too.
     doc.set_focus_to(first);
-    doc.resolve(0.0);
+    doc.resolve_at_frame_time();
     assert_eq!(color(&doc, "host"), GREEN());
     doc.mutate().remove_node(first);
-    doc.resolve(0.0);
+    doc.resolve_at_frame_time();
     assert_eq!(doc.focussed_element(), None);
     assert_eq!(color(&doc, "host"), BLACK());
 
@@ -589,7 +590,7 @@ fn cloning_a_host_copies_a_clonable_shadow_root() {
         mutator.append_children(body, &[yes_clone, no_clone]);
         (yes_clone, no_clone)
     };
-    doc.resolve(0.0);
+    doc.resolve_at_frame_time();
     assert!(doc.shadow_root_of(yes_clone).is_some());
     assert!(doc.shadow_root_of(no_clone).is_none());
     let height = |id: NodeId| doc.get_node(id).unwrap().final_layout().size.height;
@@ -700,40 +701,55 @@ fn a_hidden_element_loses_the_focus_at_the_next_style_pass() {
 
     // Nothing happens while the focussed element is rendered.
     doc.set_focus_to(plain);
-    doc.resolve(0.0);
+    doc.resolve_at_frame_time();
     assert_eq!(doc.focussed_element(), Some(plain));
-    assert_eq!(doc.take_focus_fix_up(), None);
+    assert_eq!(fix_up_blur(&mut doc), None);
 
     // An ancestor goes away.
     let hidden_box = find(&doc, "box");
     doc.mutate()
         .set_attribute(hidden_box, class.clone(), "gone");
-    doc.resolve(0.0);
+    doc.resolve_at_frame_time();
     assert_eq!(doc.focussed_element(), None);
-    assert_eq!(doc.take_focus_fix_up(), Some(plain));
-    assert_eq!(doc.take_focus_fix_up(), None, "reported once");
+    assert_eq!(fix_up_blur(&mut doc), Some(plain));
+    assert_eq!(fix_up_blur(&mut doc), None, "reported once");
 
     // The host of the focussed element's shadow tree goes away: the host stops
     // matching :focus too.
     let host = find(&doc, "host");
     doc.set_focus_to(inner);
-    doc.resolve(0.0);
+    doc.resolve_at_frame_time();
     assert_eq!(color(&doc, "host"), GREEN());
     doc.mutate().set_attribute(host, class, "gone");
-    doc.resolve(0.0);
+    doc.resolve_at_frame_time();
     assert_eq!(doc.focussed_element(), None);
-    assert_eq!(doc.take_focus_fix_up(), Some(inner));
+    assert_eq!(fix_up_blur(&mut doc), Some(inner));
     assert_eq!(doc.active_element_in(None), None);
 
     // A slotted element that loses its slot isn't rendered either.
     doc.set_focus_to(slotted);
-    doc.resolve(0.0);
+    doc.resolve_at_frame_time();
     assert_eq!(doc.focussed_element(), Some(slotted));
     doc.mutate()
         .set_attribute(slotted, qual_name!("slot"), "nowhere");
-    doc.resolve(0.0);
+    doc.resolve_at_frame_time();
     assert_eq!(doc.focussed_element(), None);
-    assert_eq!(doc.take_focus_fix_up(), Some(slotted));
+    assert_eq!(fix_up_blur(&mut doc), Some(slotted));
+}
+
+/// Empty the document's event queue and return the element whose `blur` is the last
+/// focus event in it: the one the focus fix-up took the focus from, if nothing was
+/// focussed after it.
+fn fix_up_blur(doc: &mut BaseDocument) -> Option<NodeId> {
+    let mut blurred = None;
+    while let Some(event) = doc.pop_pending_event() {
+        match event.data {
+            DomEventData::Blur(_) => blurred = Some(event.target),
+            DomEventData::Focus(_) => blurred = None,
+            _ => {}
+        }
+    }
+    blurred
 }
 
 #[test]
@@ -752,24 +768,24 @@ fn a_disabled_control_loses_the_focus_at_the_next_style_pass() {
 
     doc.set_focus_to(own);
     doc.mutate().set_attribute(own, disabled.clone(), "");
-    doc.resolve(0.0);
+    doc.resolve_at_frame_time();
     assert_eq!(doc.focussed_element(), None);
-    assert_eq!(doc.take_focus_fix_up(), Some(own));
+    assert_eq!(fix_up_blur(&mut doc), Some(own));
 
     // A disabled fieldset disables the controls in it, except those in its first legend.
     let set = find(&doc, "set");
     doc.set_focus_to(legend);
     doc.mutate().set_attribute(set, disabled, "");
-    doc.resolve(0.0);
+    doc.resolve_at_frame_time();
     assert_eq!(doc.focussed_element(), Some(legend));
     doc.set_focus_to(inside);
-    doc.resolve(0.0);
+    doc.resolve_at_frame_time();
     assert_eq!(doc.focussed_element(), None);
-    assert_eq!(doc.take_focus_fix_up(), Some(inside));
+    assert_eq!(fix_up_blur(&mut doc), Some(inside));
 
     // `disabled` means nothing on other elements.
     let plain = find(&doc, "plain");
     doc.set_focus_to(plain);
-    doc.resolve(0.0);
+    doc.resolve_at_frame_time();
     assert_eq!(doc.focussed_element(), Some(plain));
 }

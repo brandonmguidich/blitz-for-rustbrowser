@@ -1,6 +1,6 @@
-# Vendored `selectors` 0.41.0
+# Vendored `selectors` 0.44.0
 
-This is the `selectors` crate as published on crates.io (version 0.41.0, from
+This is the `selectors` crate as published on crates.io (version 0.44.0, from
 <https://github.com/servo/stylo>), with one change. The workspace patches crates.io to use
 this copy (`[patch.crates-io]` in the root `Cargo.toml`), so Stylo matches selectors with it.
 

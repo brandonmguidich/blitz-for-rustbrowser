@@ -20,6 +20,7 @@ use image::{RgbaImage, imageops};
 use linebender_resource_handle::Blob;
 use rayon::prelude::*;
 use style::computed_values::object_fit::T as ObjectFit;
+use stylo_taffy::CopyStyleGetters;
 
 use crate::BaseDocument;
 use crate::node::{ImageData, Node, RasterImageData};

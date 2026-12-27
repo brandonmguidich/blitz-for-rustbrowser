@@ -1,7 +1,8 @@
 use blitz_traits::node_id::NodeId;
-use std::{ops::Range, sync::Arc};
+use std::{range, sync::Arc};
 use style::logical_geometry::WritingMode;
 use style::properties::ComputedValues;
+use stylo_taffy::CopyStyleGetters;
 
 use atomic_refcell::AtomicRefCell;
 use markup5ever::local_name;
@@ -21,7 +22,8 @@ use style::{
 };
 use style_traits::values::specified::AllowedNumericType;
 use taffy::{
-    DetailedGridInfo, LayoutPartialTree as _, ResolveOrZero, TrackSizingFunction, style_helpers,
+    CalcHandle, DetailedGridInfo, LayoutPartialTree as _, ResolveOrZero, TrackSizingFunction,
+    style_helpers,
 };
 
 use crate::BaseDocument;
@@ -191,7 +193,9 @@ fn percent_plus_length(
             let ptr = calc as *const CalcLengthPercentage as *const ();
             // SAFETY: the pointer targets the heap allocation owned by `value`, which
             // is kept alive by `calc_values` for as long as the TableContext exists.
-            unsafe { taffy::Dimension::from_raw(taffy::CompactLength::calc(ptr)) }
+            unsafe {
+                taffy::Dimension::from_raw(taffy::CompactLength::calc(CalcHandle::from_ptr(ptr)))
+            }
         }
         UnpackedLengthPercentage::Length(len) => style_helpers::length(len.px()),
         UnpackedLengthPercentage::Percentage(p) => style_helpers::percent(p.0),
@@ -592,7 +596,7 @@ fn collect_table_cells(
             cursor.start_row();
 
             let height = node.primary_styles().and_then(|style| {
-                let height = stylo_taffy::convert::dimension(&style.clone_height());
+                let height = stylo_taffy::convert::dimension(style.get_height());
                 (height.tag() == taffy::CompactLength::LENGTH_TAG).then(|| height.value())
             });
             rows.push(TableRow {
@@ -741,7 +745,14 @@ fn collect_table_cells(
         DisplayInside::Flow
         | DisplayInside::FlowRoot
         | DisplayInside::Flex
-        | DisplayInside::Grid => {
+        | DisplayInside::Grid
+        | DisplayInside::GridLanes
+        | DisplayInside::Ruby
+        | DisplayInside::RubyBase
+        | DisplayInside::RubyBaseContainer
+        | DisplayInside::RubyText
+        | DisplayInside::RubyTextContainer
+        | DisplayInside::WebkitBox => {
             node.remove_damage(CONSTRUCT_DESCENDENT | CONSTRUCT_FC | CONSTRUCT_BOX);
             // Probably a table caption: ignore
             // println!(
@@ -753,6 +764,10 @@ fn collect_table_cells(
             node.remove_damage(CONSTRUCT_DESCENDENT | CONSTRUCT_FC | CONSTRUCT_BOX);
             //Ignore
         }
+        DisplayInside::Math => {
+            node.remove_damage(CONSTRUCT_DESCENDENT | CONSTRUCT_FC | CONSTRUCT_BOX);
+            // Ignore unsupported MathML layout.
+        }
         DisplayInside::None => {
             node.remove_damage(CONSTRUCT_DESCENDENT | CONSTRUCT_FC | CONSTRUCT_BOX);
             // Ignore
@@ -760,7 +775,7 @@ fn collect_table_cells(
     }
 }
 
-pub struct RangeIter(Range<usize>);
+pub struct RangeIter(range::RangeIter<usize>);
 
 impl Iterator for RangeIter {
     type Item = taffy::NodeId;
@@ -778,7 +793,7 @@ impl taffy::TraversePartialTree for TableTreeWrapper<'_, '_> {
 
     #[inline(always)]
     fn child_ids(&self, _node_id: taffy::NodeId) -> Self::ChildIter<'_> {
-        RangeIter(0..self.ctx.cells.len())
+        RangeIter(range::Range::from(0..self.ctx.cells.len()).into_iter())
     }
 
     #[inline(always)]
@@ -805,8 +820,8 @@ impl taffy::LayoutPartialTree for TableTreeWrapper<'_, '_> {
         &self.ctx.style
     }
 
-    fn resolve_calc_value(&self, calc_ptr: *const (), parent_size: f32) -> f32 {
-        resolve_calc_value(calc_ptr, parent_size)
+    fn resolve_calc_value(&self, calc: CalcHandle, parent_size: f32) -> f32 {
+        resolve_calc_value(calc, parent_size)
     }
 
     fn set_unrounded_layout(&mut self, node_id: taffy::NodeId, layout: &taffy::Layout) {

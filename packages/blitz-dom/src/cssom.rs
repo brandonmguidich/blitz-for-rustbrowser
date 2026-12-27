@@ -7,12 +7,12 @@
 //! style rules, `@keyframes`, ...). An empty path denotes the stylesheet's own
 //! top-level rule list.
 
+use crate::stylo::author_parser_context;
 use cssparser::Parser;
 use selectors::matching::QuirksMode;
 use selectors::parser::{ParseRelative, SelectorList};
 use style::font_face::FontFaceRule;
 use style::invalidation::stylesheets::RuleChangeKind;
-use style::parser::ParserContext;
 use style::properties::font_face::DescriptorId as FontFaceDescriptorId;
 use style::properties::{
     Importance, PropertyDeclarationBlock, PropertyId, SourcePropertyDeclaration,
@@ -770,17 +770,8 @@ impl BaseDocument {
                 let Ok(id) = FontFaceDescriptorId::from_ident(property) else {
                     return Ok(());
                 };
-                let context = ParserContext::new(
-                    Origin::Author,
-                    &url_data,
-                    Some(CssRuleType::FontFace),
-                    ParsingMode::DEFAULT,
-                    QuirksMode::NoQuirks,
-                    Default::default(),
-                    None,
-                    None,
-                    Default::default(),
-                );
+                let context =
+                    author_parser_context(&url_data, CssRuleType::FontFace, QuirksMode::NoQuirks);
                 let mut parser = Parser::new(value);
                 let mut guard = lock.write();
                 let descriptors = &mut font_face.write_with(&mut guard).descriptors;
@@ -1111,7 +1102,7 @@ impl BaseDocument {
                     set.remove_stylesheet(None, custom_media, old, &guard);
                 }
                 for (_, sheet) in &adopted {
-                    set.append_stylesheet(None, custom_media, sheet.clone(), &guard);
+                    set.append_stylesheet(sheet.clone(), &guard);
                 }
                 data.adopted = adopted;
                 self.dirty_shadow_roots.insert(root_id);

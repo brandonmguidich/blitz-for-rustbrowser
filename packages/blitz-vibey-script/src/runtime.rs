@@ -1510,6 +1510,31 @@ impl ScriptRuntime {
         }
     }
 
+    /// Fire `blur` and `focusout` at the element the last style pass took the focus from
+    /// (the HTML standard's focus fixup: it was hidden, removed or disabled; see
+    /// `BaseDocument::take_focus_fix_up`). Returns `true` if there was one.
+    pub fn fire_focus_fix_up(&mut self) -> bool {
+        let Some(node_id) = self.ctx.doc.borrow_mut().take_focus_fix_up() else {
+            return false;
+        };
+        if self.ctx.doc.borrow().get_node(node_id).is_none() {
+            return false;
+        }
+        let chain = self.ctx.doc.borrow().node_chain(node_id);
+        for (name, bubbles) in [("blur", false), ("focusout", true)] {
+            let mut event_state = EventState::default();
+            self.dispatch_event_inner(
+                &chain,
+                name,
+                bubbles,
+                |ctx, target, context| create_event(ctx, name, bubbles, false, target, context),
+                &mut event_state,
+            );
+        }
+        self.run_jobs("focus fix-up microtasks");
+        true
+    }
+
     /// Evaluate an ES module script: parse it, load its imports (via the module
     /// loader), then link and evaluate it. Uncaught errors are logged (but not
     /// propagated), matching [`eval`](Self::eval).

@@ -822,3 +822,59 @@ fn computed_style_used_values() {
          10px -10px -10px 10px|62px 47px|31px 70.5px|10%|11px 12px"
     );
 }
+
+#[test]
+fn a_hidden_or_disabled_focused_element_hears_blur_on_the_next_poll() {
+    // The focus fix-up of "update the rendering": the element loses the focus at the
+    // style pass of the next turn, then `blur` (which doesn't bubble) and `focusout`
+    // (which does) fire at it.
+    let mut doc = doc_from_html(
+        r#"
+        <html><body>
+            <div id="log"></div>
+            <form id="form"><input id="field"><button id="button">b</button></form>
+            <script>
+                const log = document.getElementById("log");
+                const field = document.getElementById("field");
+                const button = document.getElementById("button");
+                for (const el of [field, button]) {
+                    el.addEventListener("blur", () => { log.textContent += `blur ${el.id};`; });
+                }
+                document.getElementById("form").addEventListener("blur", () => { log.textContent += "bubbled;"; });
+                document.getElementById("form").addEventListener("focusout", (e) => {
+                    log.textContent += `focusout ${e.target.id} active ${document.activeElement?.id || "none"};`;
+                });
+                field.focus();
+            </script>
+        </body></html>
+        "#,
+    );
+    doc.poll(None);
+    assert_eq!(
+        text_of_selector(&doc, "#log"),
+        "",
+        "still rendered: nothing fires"
+    );
+
+    let field = doc.inner().query_selector("#field").unwrap().unwrap();
+    doc.inner_mut()
+        .mutate()
+        .set_attribute(field, blitz_dom::qual_name!("style"), "display: none");
+    assert!(doc.poll(None));
+    assert_eq!(
+        text_of_selector(&doc, "#log"),
+        "blur field;focusout field active none;"
+    );
+    assert!(!doc.poll(None), "reported once");
+
+    let button = doc.inner().query_selector("#button").unwrap().unwrap();
+    doc.inner_mut().set_focus_to(button);
+    doc.inner_mut()
+        .mutate()
+        .set_attribute(button, blitz_dom::qual_name!("disabled"), "");
+    assert!(doc.poll(None));
+    assert_eq!(
+        text_of_selector(&doc, "#log"),
+        "blur field;focusout field active none;blur button;focusout button active none;"
+    );
+}

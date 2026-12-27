@@ -697,9 +697,13 @@ impl Node {
         while let Some(parent_id) = current_id {
             let parent = &self.tree()[parent_id];
             // If this ancestor already has dirty_descendants set, we can stop
-            // because all further ancestors must also have it set
+            // because all further ancestors must also have it set. Unless it has no
+            // style: the traversal never visits an element inside a `display: none`
+            // subtree, so a flag set there by an earlier change is never cleared and
+            // says nothing about the ancestors (a `:has()` on one of them would miss
+            // every change after the first).
             if let Some(flag) = parent.dirty_descendants_flag() {
-                if flag.swap(true, Ordering::Relaxed) {
+                if flag.swap(true, Ordering::Relaxed) && parent.primary_styles().is_some() {
                     break;
                 }
             }

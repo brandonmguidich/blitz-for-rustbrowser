@@ -353,9 +353,6 @@ pub struct BaseDocument {
     /// The shadow hosts that match `:focus` because the focussed node is inside their
     /// shadow trees, innermost first.
     pub(crate) focus_hosts: Vec<NodeId>,
-    /// The element that lost the focus to the focus fix-up ([`Self::fix_up_focus`]) and
-    /// whose `blur` the host hasn't fired yet ([`Self::take_focus_fix_up`]).
-    pub(crate) focus_fixed_up: Option<NodeId>,
     /// The node which is currently active (if any)
     pub(crate) active_node_id: Option<NodeId>,
     /// The node which recieved a mousedown event (if any)
@@ -636,7 +633,6 @@ impl BaseDocument {
             focused_input_committed_value: None,
             ime_composition: None,
             focus_hosts: Vec::new(),
-            focus_fixed_up: None,
             active_node_id: None,
             mousedown_node_id: None,
             has_active_animations: false,
@@ -1079,6 +1075,21 @@ impl BaseDocument {
 
     pub(crate) fn on_event_queue_drained(&mut self) {
         self.pending_selectionchange.clear();
+    }
+
+    /// Drop the queued `blur`, `focusout`, `focus` and `focusin` events. For hosts whose
+    /// script `focus()` and `blur()` fire these themselves before returning, as the HTML
+    /// standard has it: the copies queued by the focus change would fire a second time.
+    pub fn discard_pending_focus_events(&mut self) {
+        self.pending_events.retain(|event| {
+            !matches!(
+                event.data,
+                DomEventData::Blur(_)
+                    | DomEventData::FocusOut(_)
+                    | DomEventData::Focus(_)
+                    | DomEventData::FocusIn(_)
+            )
+        });
     }
 
     /// Whether there are queued events waiting to be dispatched
@@ -2484,22 +2495,15 @@ impl BaseDocument {
     /// The focus fix-up rule (<https://html.spec.whatwg.org/#focus-fixup-rule>): when the
     /// focussed element is no longer rendered (it or an ancestor in the flat tree has
     /// `display: none`, or it isn't slotted any more) or has become a disabled form
-    /// control, the focus goes back to the document. Called after each style pass. Returns the element that lost the focus,
-    /// which [`Self::take_focus_fix_up`] hands to the host so it can fire `blur`.
+    /// control, the focus goes back to the document. Called after each style pass. Returns the element that lost the focus;
+    /// its `blur` and `focusout` are queued like those of any other focus change.
     pub fn fix_up_focus(&mut self) -> Option<NodeId> {
         let focussed = self.focus_node_id?;
         if self.is_rendered(focussed) && !self.is_disabled(focussed) {
             return None;
         }
         self.clear_focus();
-        self.focus_fixed_up = Some(focussed);
         Some(focussed)
-    }
-
-    /// The element that last lost the focus to [`Self::fix_up_focus`], once: the host
-    /// fires `blur` and `focusout` at it.
-    pub fn take_focus_fix_up(&mut self) -> Option<NodeId> {
-        self.focus_fixed_up.take()
     }
 
     /// Whether `node_id` is a disabled form control

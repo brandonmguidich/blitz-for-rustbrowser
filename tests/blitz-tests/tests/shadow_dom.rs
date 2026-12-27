@@ -5,6 +5,7 @@
 use blitz_dom::node::{ShadowRootInit, ShadowRootMode, SlotAssignmentMode};
 use blitz_dom::{BaseDocument, CopyStyleGetters, DocumentConfig, NodeId, qual_name};
 use blitz_html::{HtmlDocument, HtmlProvider};
+use blitz_traits::events::DomEventData;
 use blitz_traits::shell::{ColorScheme, Viewport};
 use std::sync::Arc;
 use style::color::AbsoluteColor;
@@ -702,7 +703,7 @@ fn a_hidden_element_loses_the_focus_at_the_next_style_pass() {
     doc.set_focus_to(plain);
     doc.resolve_at_frame_time();
     assert_eq!(doc.focussed_element(), Some(plain));
-    assert_eq!(doc.take_focus_fix_up(), None);
+    assert_eq!(fix_up_blur(&mut doc), None);
 
     // An ancestor goes away.
     let hidden_box = find(&doc, "box");
@@ -710,8 +711,8 @@ fn a_hidden_element_loses_the_focus_at_the_next_style_pass() {
         .set_attribute(hidden_box, class.clone(), "gone");
     doc.resolve_at_frame_time();
     assert_eq!(doc.focussed_element(), None);
-    assert_eq!(doc.take_focus_fix_up(), Some(plain));
-    assert_eq!(doc.take_focus_fix_up(), None, "reported once");
+    assert_eq!(fix_up_blur(&mut doc), Some(plain));
+    assert_eq!(fix_up_blur(&mut doc), None, "reported once");
 
     // The host of the focussed element's shadow tree goes away: the host stops
     // matching :focus too.
@@ -722,7 +723,7 @@ fn a_hidden_element_loses_the_focus_at_the_next_style_pass() {
     doc.mutate().set_attribute(host, class, "gone");
     doc.resolve_at_frame_time();
     assert_eq!(doc.focussed_element(), None);
-    assert_eq!(doc.take_focus_fix_up(), Some(inner));
+    assert_eq!(fix_up_blur(&mut doc), Some(inner));
     assert_eq!(doc.active_element_in(None), None);
 
     // A slotted element that loses its slot isn't rendered either.
@@ -733,7 +734,22 @@ fn a_hidden_element_loses_the_focus_at_the_next_style_pass() {
         .set_attribute(slotted, qual_name!("slot"), "nowhere");
     doc.resolve_at_frame_time();
     assert_eq!(doc.focussed_element(), None);
-    assert_eq!(doc.take_focus_fix_up(), Some(slotted));
+    assert_eq!(fix_up_blur(&mut doc), Some(slotted));
+}
+
+/// Empty the document's event queue and return the element whose `blur` is the last
+/// focus event in it: the one the focus fix-up took the focus from, if nothing was
+/// focussed after it.
+fn fix_up_blur(doc: &mut BaseDocument) -> Option<NodeId> {
+    let mut blurred = None;
+    while let Some(event) = doc.pop_pending_event() {
+        match event.data {
+            DomEventData::Blur(_) => blurred = Some(event.target),
+            DomEventData::Focus(_) => blurred = None,
+            _ => {}
+        }
+    }
+    blurred
 }
 
 #[test]
@@ -754,7 +770,7 @@ fn a_disabled_control_loses_the_focus_at_the_next_style_pass() {
     doc.mutate().set_attribute(own, disabled.clone(), "");
     doc.resolve_at_frame_time();
     assert_eq!(doc.focussed_element(), None);
-    assert_eq!(doc.take_focus_fix_up(), Some(own));
+    assert_eq!(fix_up_blur(&mut doc), Some(own));
 
     // A disabled fieldset disables the controls in it, except those in its first legend.
     let set = find(&doc, "set");
@@ -765,7 +781,7 @@ fn a_disabled_control_loses_the_focus_at_the_next_style_pass() {
     doc.set_focus_to(inside);
     doc.resolve_at_frame_time();
     assert_eq!(doc.focussed_element(), None);
-    assert_eq!(doc.take_focus_fix_up(), Some(inside));
+    assert_eq!(fix_up_blur(&mut doc), Some(inside));
 
     // `disabled` means nothing on other elements.
     let plain = find(&doc, "plain");

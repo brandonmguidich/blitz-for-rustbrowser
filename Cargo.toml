@@ -346,3 +346,7 @@ wgpu_context = { workspace = true }
 # vendor/selectors/VENDORED.md.
 [patch.crates-io]
 selectors = { path = "vendor/selectors" }
+# Parley's font lookup with one fix (fallback fonts for a script and language pair that
+# isn't tracked were asked of the system for every text segment), see
+# vendor/fontique/VENDORED.md.
+fontique = { path = "vendor/fontique" }

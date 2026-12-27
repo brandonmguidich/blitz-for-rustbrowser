@@ -27,7 +27,7 @@ members = [
     "examples/wgpu_texture",
     "examples/wasm_hello",
 ]
-exclude = ["sites"]
+exclude = ["sites", "vendor"]
 resolver = "2"
 
 [workspace.package]
@@ -326,3 +326,8 @@ rustc-hash = { workspace = true }
 # [patch."https://github.com/linebender/parley"]
 # parley = { path = "../parley/parley" }
 # fontique = { path = "../parley/fontique" }
+
+# Stylo's selector matching with one fix (`:host(:host)` must not match), see
+# vendor/selectors/VENDORED.md.
+[patch.crates-io]
+selectors = { path = "vendor/selectors" }

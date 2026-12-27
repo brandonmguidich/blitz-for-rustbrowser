@@ -450,7 +450,13 @@ impl DocumentMutator<'_> {
         // If node if not in the document, then don't apply any special behaviours
         // and simply set the attribute value
         if !node.flags.is_in_document() {
-            // Except checkedness, which is read back from the checkbox state once it exists
+            // Except an image's `src`: browsers load it even while the element is
+            // detached (`new Image().src = …` preloads and fires `load`).
+            if (tag, attr) == tag_and_attr!("img", "src") {
+                self.load_image(node_id);
+                return;
+            }
+            // And checkedness, which is read back from the checkbox state once it exists
             if (tag, attr) == tag_and_attr!("input", "checked")
                 && element.checkbox_input_checked().is_some()
             {

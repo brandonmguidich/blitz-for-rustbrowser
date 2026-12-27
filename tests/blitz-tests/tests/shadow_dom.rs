@@ -735,3 +735,41 @@ fn a_hidden_element_loses_the_focus_at_the_next_style_pass() {
     assert_eq!(doc.focussed_element(), None);
     assert_eq!(doc.take_focus_fix_up(), Some(slotted));
 }
+
+#[test]
+fn a_disabled_control_loses_the_focus_at_the_next_style_pass() {
+    let mut doc = layout_doc(
+        r#"<input id="own">
+        <fieldset id="set"><legend><input id="legend"></legend><input id="inside"></fieldset>
+        <div id="plain" tabindex="0" disabled>not a form control</div>"#,
+    );
+    let disabled = qual_name!("disabled");
+    let (own, inside, legend) = (
+        find(&doc, "own"),
+        find(&doc, "inside"),
+        find(&doc, "legend"),
+    );
+
+    doc.set_focus_to(own);
+    doc.mutate().set_attribute(own, disabled.clone(), "");
+    doc.resolve_at_frame_time();
+    assert_eq!(doc.focussed_element(), None);
+    assert_eq!(doc.take_focus_fix_up(), Some(own));
+
+    // A disabled fieldset disables the controls in it, except those in its first legend.
+    let set = find(&doc, "set");
+    doc.set_focus_to(legend);
+    doc.mutate().set_attribute(set, disabled, "");
+    doc.resolve_at_frame_time();
+    assert_eq!(doc.focussed_element(), Some(legend));
+    doc.set_focus_to(inside);
+    doc.resolve_at_frame_time();
+    assert_eq!(doc.focussed_element(), None);
+    assert_eq!(doc.take_focus_fix_up(), Some(inside));
+
+    // `disabled` means nothing on other elements.
+    let plain = find(&doc, "plain");
+    doc.set_focus_to(plain);
+    doc.resolve_at_frame_time();
+    assert_eq!(doc.focussed_element(), Some(plain));
+}

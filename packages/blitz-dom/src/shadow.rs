@@ -101,6 +101,20 @@ impl BaseDocument {
         self.get_node(host_id)?.shadow_root()
     }
 
+    /// `activeElement` of the document (`None`) or of shadow root `scope`: the focused
+    /// element as that tree sees it. Focus inside a nested shadow tree shows as the host
+    /// in the scope's tree, and a shadow root that doesn't contain the focus has none.
+    pub fn active_element_in(&self, scope: Option<NodeId>) -> Option<NodeId> {
+        let mut current = self.focus_node_id?;
+        loop {
+            let root_id = self.get_node(current)?.containing_shadow_root();
+            if root_id == scope {
+                return Some(current);
+            }
+            current = self.nodes[root_id?].shadow_root_data()?.host;
+        }
+    }
+
     /// Whether any shadow root was ever attached in this document. While none was, the
     /// mutator skips every shadow-related check, so documents without shadow DOM pay
     /// nothing for it.
@@ -171,7 +185,8 @@ impl BaseDocument {
 
         let slots = self.slots_in(root_id);
         // In named mode the first slot (in tree order) with a name takes everything that
-        // asks for that name. Manual assignment isn't supported yet: such slots stay empty.
+        // asks for that name, in tree order. In manual mode a slot takes the host
+        // children it was given with `assign()`, in the order they were given.
         let mut assignment: Vec<ThinVec<NodeId>> = vec![ThinVec::new(); slots.len()];
         let mut slot_of_child: Vec<(NodeId, Option<NodeId>)> = Vec::new();
         for &child_id in self.nodes[host_id].children.iter() {
@@ -179,18 +194,37 @@ impl BaseDocument {
             if !child.is_slottable() {
                 continue;
             }
-            let wanted = child.requested_slot_name();
-            let index = (!manual)
-                .then(|| {
-                    slots
-                        .iter()
-                        .position(|&slot| self.nodes[slot].slot_name() == wanted)
-                })
-                .flatten();
-            if let Some(index) = index {
+            let index = if manual {
+                self.manual_slot_of
+                    .get(&child_id)
+                    .and_then(|wanted| slots.iter().position(|slot| slot == wanted))
+            } else {
+                let wanted = child.requested_slot_name();
+                slots
+                    .iter()
+                    .position(|&slot| self.nodes[slot].slot_name() == wanted)
+            };
+            if let (Some(index), false) = (index, manual) {
                 assignment[index].push(child_id);
             }
             slot_of_child.push((child_id, index.map(|index| slots[index])));
+        }
+        if manual {
+            for (index, slot_id) in slots.iter().enumerate() {
+                let given = self
+                    .manual_slot_nodes
+                    .get(slot_id)
+                    .map_or(&[][..], Vec::as_slice);
+                assignment[index] = given
+                    .iter()
+                    .copied()
+                    .filter(|&id| {
+                        self.nodes
+                            .get(id)
+                            .is_some_and(|n| n.parent == Some(host_id))
+                    })
+                    .collect();
+            }
         }
 
         let mut changed_slots = Vec::new();
@@ -459,6 +493,47 @@ impl DocumentMutator<'_> {
         Ok(root_id)
     }
 
+    /// `HTMLSlotElement.assign(...nodes)`: make `nodes` the slottables manually assigned
+    /// to `slot_id`, taking each away from the slot it was given to before
+    /// (<https://html.spec.whatwg.org/#dom-slot-assign>). The assignment shows once the
+    /// slot is in a shadow tree whose slot assignment is manual and the nodes are
+    /// children of its host; they render in the order given here.
+    pub fn assign_slot_manually(&mut self, slot_id: NodeId, nodes: &[NodeId]) {
+        // The slots whose assignment this changes: this one and those it takes from.
+        let mut changed_slots = vec![slot_id];
+        for node_id in self
+            .doc
+            .manual_slot_nodes
+            .remove(&slot_id)
+            .unwrap_or_default()
+        {
+            self.doc.manual_slot_of.remove(&node_id);
+        }
+        let mut given = Vec::with_capacity(nodes.len());
+        for &node_id in nodes {
+            if given.contains(&node_id) {
+                continue;
+            }
+            if let Some(other_id) = self.doc.manual_slot_of.insert(node_id, slot_id) {
+                if let Some(others) = self.doc.manual_slot_nodes.get_mut(&other_id) {
+                    others.retain(|id| *id != node_id);
+                }
+                changed_slots.push(other_id);
+            }
+            given.push(node_id);
+        }
+        if !given.is_empty() {
+            self.doc.manual_slot_nodes.insert(slot_id, given);
+        }
+        for slot_id in changed_slots {
+            if let Some(root_id) = self.doc.nodes[slot_id].containing_shadow_root() {
+                self.doc.mark_slots_dirty(root_id);
+                let connected = self.doc.nodes[slot_id].flags.is_in_document();
+                self.note_shadow_change(connected);
+            }
+        }
+    }
+
     /// Record that a shadow-related change touched the rendered document.
     fn note_shadow_change(&mut self, connected: bool) {
         if connected {
@@ -557,8 +632,32 @@ impl DocumentMutator<'_> {
             if let Some(root_id) = node.containing_shadow_root() {
                 self.doc.mark_slots_dirty(root_id);
             }
+        } else if *name == local_name!("exportparts") && node.shadow_root().is_some() {
+            // Which `::part()` rules of outer trees reach into this host's shadow tree
+            // changes. Stylo's snapshots don't track exported parts, so restyle the tree.
+            let node = &mut self.doc.nodes[node_id];
+            node.set_restyle_hint(RestyleHint::restyle_subtree());
+            node.mark_ancestors_dirty();
         }
     }
+}
+
+/// The `(inner, outer)` pairs of an `exportparts` attribute value: `"a, b: c"` exports the
+/// shadow tree's part `a` as `a` and its part `b` as `c`
+/// (<https://drafts.csswg.org/css-shadow-parts/#parsing-mapping-list>). Entries that
+/// don't parse are skipped.
+pub(crate) fn part_mappings(value: &str) -> impl Iterator<Item = (&str, &str)> {
+    value.split(',').filter_map(|entry| {
+        let (inner, outer) = match entry.split_once(':') {
+            Some((inner, outer)) => (inner.trim_matches(' '), outer.trim_matches(' ')),
+            None => {
+                let name = entry.trim_matches(' ');
+                (name, name)
+            }
+        };
+        let is_name = |name: &str| !name.is_empty() && !name.contains([' ', ':']);
+        (is_name(inner) && is_name(outer)).then_some((inner, outer))
+    })
 }
 
 /// The host of shadow root `root_id`.

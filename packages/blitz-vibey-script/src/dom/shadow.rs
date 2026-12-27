@@ -28,6 +28,7 @@ pub(crate) fn init_element_shadow_api(proto: &JsObject, context: &mut Context) {
     define_accessor(proto, "name", Some(get_name), Some(set_name), context);
     define_method(proto, "assignedNodes", 0, assigned_nodes, context);
     define_method(proto, "assignedElements", 0, assigned_elements, context);
+    define_method(proto, "assign", 0, assign, context);
 }
 
 /// `assignedSlot` and `getRootNode()` on the node prototype (text is slottable too).
@@ -55,6 +56,7 @@ pub(crate) fn init_shadow_root_proto(proto: &JsObject, context: &mut Context) {
         context,
     );
     define_accessor(proto, "clonable", Some(clonable), None, context);
+    define_accessor(proto, "activeElement", Some(active_element), None, context);
     define_accessor(proto, "serializable", Some(serializable), None, context);
     define_method(proto, "getElementById", 1, get_element_by_id, context);
 }
@@ -257,6 +259,32 @@ fn get_name(this: &JsValue, _: &[JsValue], context: &mut Context) -> JsResult<Js
 
 fn set_name(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
     reflect_set(this, args, context, "name")
+}
+
+/// `slot.assign(...nodes)`: manual slot assignment.
+fn assign(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    let ctx = dom_ctx(context)?;
+    let slot_id = this_node_id(this)?;
+    let nodes = args
+        .iter()
+        .map(this_node_id)
+        .collect::<JsResult<Vec<_>>>()?;
+    let mut doc = ctx.doc.borrow_mut();
+    if doc
+        .get_node(slot_id)
+        .is_some_and(|node| node.is_slot_element())
+    {
+        doc.mutate().assign_slot_manually(slot_id, &nodes);
+    }
+    Ok(JsValue::undefined())
+}
+
+/// `shadowRoot.activeElement`: the focused element as this shadow tree sees it.
+fn active_element(this: &JsValue, _: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    let ctx = dom_ctx(context)?;
+    let root_id = this_node_id(this)?;
+    let focus_id = ctx.doc.borrow().active_element_in(Some(root_id));
+    Ok(node_or_null(&ctx, focus_id, context))
 }
 
 /// `assignedSlot`: the slot a slottable is assigned to, unless it is in a closed tree.

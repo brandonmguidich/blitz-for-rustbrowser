@@ -590,7 +590,11 @@ fn clone_node(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResu
             };
             let mut mutr = doc.mutate();
             match src {
-                CloneSrc::Element(name, attrs) => mutr.create_element(name, attrs),
+                CloneSrc::Element(name, attrs) => {
+                    let clone_id = mutr.create_element(name, attrs);
+                    mutr.clone_shadow_root(node_id, clone_id);
+                    clone_id
+                }
                 CloneSrc::Text(content) => mutr.create_text_node(&content),
                 CloneSrc::Other => mutr.create_comment_node(""),
             }

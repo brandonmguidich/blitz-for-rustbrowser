@@ -33,7 +33,16 @@ impl HtmlParserProvider for HtmlProvider {
         element_id: NodeId,
         html: &str,
     ) {
-        DocumentHtmlParser::parse_inner_html_into_mutator(mutr, element_id, html);
+        DocumentHtmlParser::parse_fragment_into_mutator(mutr, element_id, html, false);
+    }
+
+    fn parse_html_unsafe<'m2, 'doc2>(
+        &self,
+        mutr: &'m2 mut DocumentMutator<'doc2>,
+        element_id: NodeId,
+        html: &str,
+    ) {
+        DocumentHtmlParser::parse_fragment_into_mutator(mutr, element_id, html, true);
     }
 
     fn parse_document(
@@ -162,6 +171,19 @@ impl<'m, 'doc> DocumentHtmlParser<'m, 'doc> {
         element_id: NodeId,
         html: &str,
     ) {
+        Self::parse_fragment_into_mutator(mutr, element_id, html, false);
+    }
+
+    /// Parse `html` as a fragment in the context of `element_id` and append the result
+    /// to it. `<template shadowrootmode>` elements become shadow roots only with
+    /// `allow_declarative_shadow_roots` (`setHTMLUnsafe()`; `innerHTML` leaves them as
+    /// templates).
+    pub fn parse_fragment_into_mutator<'a, 'd>(
+        mutr: &'a mut DocumentMutator<'d>,
+        element_id: NodeId,
+        html: &str,
+        allow_declarative_shadow_roots: bool,
+    ) {
         let opts = ParseOpts {
             tokenizer: TokenizerOpts::default(),
             tree_builder: TreeBuilderOpts {
@@ -180,7 +202,7 @@ impl<'m, 'doc> DocumentHtmlParser<'m, 'doc> {
             .and_then(|node| node.shadow_root_data())
             .map_or(element_id, |data| data.host);
         let mut sink = DocumentHtmlParser::new(mutr);
-        sink.allow_declarative_shadow_roots = false;
+        sink.allow_declarative_shadow_roots = allow_declarative_shadow_roots;
         html5ever::driver::parse_fragment_for_element(sink, opts, context_id, false, None)
             .from_utf8()
             .read_from(&mut html.as_bytes())

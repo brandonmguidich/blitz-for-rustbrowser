@@ -204,6 +204,13 @@ impl DocumentMutator<'_> {
         self.doc.deep_clone_node(node_id)
     }
 
+    /// Give `clone_id`, a shallow clone of `host_id`, a copy of `host_id`'s shadow root
+    /// if that root is clonable (see [`BaseDocument::clone_shadow_root`]).
+    /// [`Self::deep_clone_node`] does this itself.
+    pub fn clone_shadow_root(&mut self, host_id: NodeId, clone_id: NodeId) -> Option<NodeId> {
+        self.doc.clone_shadow_root(host_id, clone_id)
+    }
+
     /// Create (or return the existing) "template contents" fragment node for a
     /// `<template>` element. The contents node is detached from the tree (so it
     /// is inert: never styled or rendered) and is exposed to JavaScript as the
@@ -1350,6 +1357,17 @@ impl<'doc> DocumentMutator<'doc> {
             .html_parser_provider
             .clone()
             .parse_inner_html(self, node_id, html);
+    }
+
+    /// `Element.setHTMLUnsafe(html)` (also on shadow roots): replace `node_id`'s children
+    /// with the parsed `html`, turning `<template shadowrootmode>` elements into shadow
+    /// roots, which [`Self::set_inner_html`] doesn't.
+    pub fn set_html_unsafe(&mut self, node_id: NodeId, html: &str) {
+        self.remove_and_drop_all_children(node_id);
+        self.doc
+            .html_parser_provider
+            .clone()
+            .parse_html_unsafe(self, node_id, html);
     }
 
     fn flush_eager_ops(&mut self) {

@@ -73,6 +73,25 @@ pub(super) fn set_inner_html(
     args: &[JsValue],
     context: &mut Context,
 ) -> JsResult<JsValue> {
+    replace_children_with_html(this, args, context, false)
+}
+
+/// `setHTMLUnsafe(html)`: like the `innerHTML` setter, but declarative shadow roots in
+/// `html` are attached.
+pub(super) fn set_html_unsafe(
+    this: &JsValue,
+    args: &[JsValue],
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    replace_children_with_html(this, args, context, true)
+}
+
+fn replace_children_with_html(
+    this: &JsValue,
+    args: &[JsValue],
+    context: &mut Context,
+    declarative_shadow_roots: bool,
+) -> JsResult<JsValue> {
     let ctx = dom_ctx(context)?;
     let node_id = this_node_id(this)?;
     let html = to_rust_string(args.first().unwrap_or(&JsValue::undefined()), context)?;
@@ -84,7 +103,11 @@ pub(super) fn set_inner_html(
     for child_id in mutr.child_ids(node_id) {
         mutr.remove_node(child_id);
     }
-    mutr.set_inner_html(node_id, &html);
+    if declarative_shadow_roots {
+        mutr.set_html_unsafe(node_id, &html);
+    } else {
+        mutr.set_inner_html(node_id, &html);
+    }
     Ok(JsValue::undefined())
 }
 

@@ -111,6 +111,10 @@ impl BaseDocument {
         // Next we resolve layout with the data resolved by stlist
         self.resolve_layout();
         timer.record_time("layout");
+
+        // Now that the boxes are known, keep each image's pixels at the size it is shown at
+        self.fit_images();
+        timer.record_time("images");
         self.nodes.bump_geometry_generation();
 
         // Resolve transforms

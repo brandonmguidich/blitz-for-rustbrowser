@@ -1361,6 +1361,7 @@ impl<'doc> DocumentMutator<'doc> {
                     if src_changed || !shown {
                         self.doc.report_image_load(target_id, true);
                     }
+                    self.doc.track_image_fit(target_id);
                     return;
                 }
 

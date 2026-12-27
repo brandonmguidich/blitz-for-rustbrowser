@@ -372,6 +372,11 @@ pub struct BaseDocument {
     /// requests for the same URL are queued here instead of starting new fetches.
     /// Value is a list of (node_id, image_type) pairs waiting for the image.
     pub(crate) pending_images: HashMap<String, Vec<(NodeId, ImageType)>>,
+    /// The `<img>` elements whose pixels are kept at their displayed size (`image_fit.rs`).
+    pub(crate) fitted_images: Vec<NodeId>,
+    /// Bytes of image pixels that arrived since the last fit (see
+    /// [`BaseDocument::unfitted_image_bytes`]).
+    pub(crate) unfitted_image_bytes: usize,
 
     /// Nodes whose `background-image`/`mask-image` layers need flushing to
     /// dedicated storage on the node because their style changed (populated by
@@ -555,6 +560,8 @@ impl BaseDocument {
             deferred_construction_nodes: Vec::new(),
             image_cache: HashMap::new(),
             pending_images: HashMap::new(),
+            fitted_images: Vec::new(),
+            unfitted_image_bytes: 0,
             pending_style_image_nodes: Vec::new(),
             shadow_roots: HashSet::new(),
             dirty_shadow_roots: HashSet::new(),
@@ -1495,9 +1502,15 @@ impl BaseDocument {
                 self.stylist
                     .force_stylesheet_origins_dirty(style::stylesheets::OriginSet::all());
             }
-            Resource::Image(_kind, width, height, image_data) => {
-                // Create the ImageData and cache it
-                let image = ImageData::Raster(RasterImageData::new(width, height, image_data));
+            Resource::Image(_kind, width, height, image_data, encoded) => {
+                // Create the ImageData and cache it. The file is kept only for images
+                // that may later be stored at their displayed size.
+                let image =
+                    ImageData::Raster(if crate::image_fit::is_worth_fitting(width, height) {
+                        RasterImageData::with_encoded(width, height, image_data, encoded)
+                    } else {
+                        RasterImageData::new(width, height, image_data)
+                    });
 
                 let Some(url) = res.request_url.as_ref().or(res.resolved_url.as_ref()) else {
                     return;
@@ -1601,6 +1614,7 @@ impl BaseDocument {
                     node.clear_layout_cache();
                     node.insert_damage(ALL_DAMAGE);
                     self.report_image_load(node_id, true);
+                    self.track_image_fit(node_id);
                 }
                 ImageType::Background(idx) | ImageType::Mask(idx) => {
                     let layer_image = node.element_data_mut().and_then(|el| {

@@ -687,8 +687,9 @@ fn to_peniko_image(image: &RasterImageData, quality: peniko::ImageQuality) -> pe
         image: ImageData {
             data: image.data.clone(),
             format: peniko::ImageFormat::Rgba8,
-            width: image.width,
-            height: image.height,
+            // The pixels held, which may be fewer than the image's own size
+            width: image.data_width,
+            height: image.data_height,
             alpha_type: peniko::ImageAlphaType::Alpha,
         },
         sampler: ImageSampler {
@@ -1208,8 +1209,10 @@ impl ElementCx<'_, '_> {
             let x = x + x_offset.px() as f64;
             let y = y + y_offset.px() as f64;
 
-            let x_scale = paint_size.width as f64 / object_size.width as f64;
-            let y_scale = paint_size.height as f64 / object_size.height as f64;
+            // The image is sized by its own dimensions (above) and drawn from the pixels
+            // held, which may have been scaled down to this box (blitz-dom's image_fit).
+            let x_scale = paint_size.width as f64 / image.data_width as f64;
+            let y_scale = paint_size.height as f64 / image.data_height as f64;
             let transform = self
                 .transform
                 .pre_translate(Vec2 { x, y })

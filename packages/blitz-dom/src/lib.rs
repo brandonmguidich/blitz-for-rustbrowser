@@ -49,6 +49,7 @@ mod form;
 mod html;
 /// Loading of `<iframe>` elements into sub-documents.
 mod iframe;
+mod image_fit;
 /// Integration of taffy and the DOM.
 mod layout;
 mod mutation_record;

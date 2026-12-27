@@ -169,14 +169,17 @@ impl Provider {
                 let file_content = std::fs::read(path)?;
                 Ok((request.url.to_string(), Bytes::from(file_content)))
             }
-            _ => Self::fetch_http(client, request, per_host_limits).await,
+            _ => Self::fetch_http(client, request, per_host_limits, None).await,
         }
     }
 
+    /// `document`, when given, makes this a document fetch: any HTTP status succeeds, and
+    /// the status and `Content-Type` header are stored there.
     async fn fetch_http(
         client: Client,
         request: Request,
         per_host_limits: HostLimits,
+        document: Option<&mut Option<(u16, Option<String>)>>,
     ) -> Result<(String, Bytes), ProviderError> {
         // Acquire a per-host permit, held for the duration of the request, to
         // keep total in-flight requests per origin bounded.
@@ -211,6 +214,18 @@ impl Provider {
         let response = req.send().await?;
         let status = response.status();
         let final_url = response.url().to_string();
+
+        if let Some(document) = document {
+            // A document is shown whatever its status: a site's own "not found" page is
+            // still a page. Its bytes are decoded by the caller, which needs the charset.
+            let content_type = response
+                .headers()
+                .get(reqwest::header::CONTENT_TYPE)
+                .and_then(|value| value.to_str().ok())
+                .map(str::to_owned);
+            *document = Some((status.as_u16(), content_type));
+            return Ok((final_url, response.bytes().await?));
+        }
 
         if status.is_success() {
             return Ok((final_url, response.bytes().await?));
@@ -253,6 +268,30 @@ impl Provider {
 
             callback(result);
         });
+    }
+
+    /// Fetch an `http(s)` document for display: unlike [`Provider::fetch_async`], a
+    /// response with an error status is returned too (a site's own 404 page is a page),
+    /// along with what the caller needs to decode and report it.
+    pub async fn fetch_document(
+        &self,
+        request: Request,
+    ) -> Result<DocumentResponse, ProviderError> {
+        let mut meta = None;
+        let (url, body) = Self::fetch_http(
+            self.client.clone(),
+            request,
+            self.per_host_limits.clone(),
+            Some(&mut meta),
+        )
+        .await?;
+        let (status, content_type) = meta.expect("a document fetch reports its status");
+        Ok(DocumentResponse {
+            url,
+            status,
+            content_type,
+            body,
+        })
     }
 
     pub async fn fetch_async(&self, request: Request) -> Result<(String, Bytes), ProviderError> {
@@ -355,6 +394,19 @@ where
             Poll::Pending => Poll::Pending,
         }
     }
+}
+
+/// What [`Provider::fetch_document`] returns.
+#[derive(Debug, Clone)]
+pub struct DocumentResponse {
+    /// The URL after redirects.
+    pub url: String,
+    /// The HTTP status code, which may be an error: the body is still the page to show.
+    pub status: u16,
+    /// The `Content-Type` header, if the server sent one.
+    pub content_type: Option<String>,
+    /// The body, not decoded.
+    pub body: Bytes,
 }
 
 #[derive(Debug)]

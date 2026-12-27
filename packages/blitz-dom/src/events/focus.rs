@@ -7,10 +7,12 @@ pub(crate) fn generate_focus_events(
     update_focus: &mut dyn FnMut(&mut BaseDocument),
     dispatch_event: &mut dyn FnMut(DomEvent),
 ) {
-    // Update focus, tracking which node was focussed before and after
-    let old_focus = doc.get_focussed_node_id();
+    // Update focus, tracking which node was focussed before and after. While nothing is
+    // focussed, nothing gets the events: the root element only stands in as the target
+    // of key events then (`get_focussed_node_id`), it doesn't hold the focus.
+    let old_focus = doc.focussed_element();
     update_focus(doc);
-    let new_focus = doc.get_focussed_node_id();
+    let new_focus = doc.focussed_element();
 
     if old_focus == new_focus {
         return;

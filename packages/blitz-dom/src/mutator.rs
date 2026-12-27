@@ -499,7 +499,9 @@ impl DocumentMutator<'_> {
         if !node.flags.is_in_document() {
             // Except an image's `src`: browsers load it even while the element is
             // detached (`new Image().src = …` preloads and fires `load`).
-            if (tag, attr) == tag_and_attr!("img", "src") {
+            if (tag, attr) == tag_and_attr!("img", "src")
+                || (tag, attr) == tag_and_attr!("img", "srcset")
+            {
                 self.load_image(node_id);
                 return;
             }
@@ -521,6 +523,8 @@ impl DocumentMutator<'_> {
         if (tag, attr) == tag_and_attr!("input", "checked") {
             set_input_checked_state(element, value.to_string());
         } else if (tag, attr) == tag_and_attr!("img", "src")
+            || (tag, attr) == tag_and_attr!("img", "srcset")
+            || (tag, attr) == tag_and_attr!("img", "sizes")
             || (cfg!(feature = "svg")
                 && matches!(
                     element.name.expanded(),
@@ -1649,7 +1653,23 @@ impl<'doc> DocumentMutator<'doc> {
             return;
         };
         let is_html_img = element.is_html_img();
-        let raw_src = element.image_source_attr();
+        // For an `<img>`, the candidate of `srcset` that fits the viewport, or else `src`
+        // (which pages set to their largest file: see `srcset.rs`).
+        let viewport = self.doc.viewport();
+        let scale = viewport.scale();
+        let viewport_width = viewport.window_size.0 as f32 / scale;
+        let chosen = element
+            .attr(local_name!("srcset"))
+            .filter(|_| is_html_img)
+            .and_then(|srcset| {
+                crate::srcset::select_source(
+                    srcset,
+                    element.attr(local_name!("sizes")),
+                    viewport_width,
+                    scale,
+                )
+            });
+        let raw_src = chosen.or_else(|| element.image_source_attr());
         let has_src = raw_src.is_some();
         let Some(src) = raw_src
             .filter(|src| !src.is_empty())

@@ -444,7 +444,9 @@ impl DocumentMutator<'_> {
         // and simply set the attribute value. Except an image's `src`: browsers load it
         // even while detached (`new Image().src = …` preloads and fires `load`).
         if !node.flags.is_in_document() {
-            if (tag, attr) == tag_and_attr!("img", "src") {
+            if (tag, attr) == tag_and_attr!("img", "src")
+                || (tag, attr) == tag_and_attr!("img", "srcset")
+            {
                 self.load_image(node_id, true);
             }
             return;
@@ -458,7 +460,10 @@ impl DocumentMutator<'_> {
 
         if (tag, attr) == tag_and_attr!("input", "checked") {
             set_input_checked_state(element, value.to_string());
-        } else if (tag, attr) == tag_and_attr!("img", "src") {
+        } else if (tag, attr) == tag_and_attr!("img", "src")
+            || (tag, attr) == tag_and_attr!("img", "srcset")
+            || (tag, attr) == tag_and_attr!("img", "sizes")
+        {
             self.load_image(node_id, true);
         } else if (tag, attr) == tag_and_attr!("canvas", "src") {
             self.load_custom_paint_src(node_id);
@@ -1324,7 +1329,20 @@ impl<'doc> DocumentMutator<'doc> {
     /// inserted: an image it already shows is then not reported as loaded again.
     fn load_image(&mut self, target_id: NodeId, src_changed: bool) {
         let node = &self.doc.nodes[target_id];
-        if let Some(raw_src) = node.attr(local_name!("src")) {
+        // The candidate of `srcset` that fits the viewport, or else `src` (which pages
+        // set to their largest file: see `srcset.rs`).
+        let viewport = self.doc.viewport();
+        let scale = viewport.scale();
+        let viewport_width = viewport.window_size.0 as f32 / scale;
+        let chosen = node.attr(local_name!("srcset")).and_then(|srcset| {
+            crate::srcset::select_source(
+                srcset,
+                node.attr(local_name!("sizes")),
+                viewport_width,
+                scale,
+            )
+        });
+        if let Some(raw_src) = chosen.or_else(|| node.attr(local_name!("src"))) {
             if !raw_src.is_empty() {
                 let src = self.doc.resolve_url(raw_src);
                 let src_string = src.as_str();

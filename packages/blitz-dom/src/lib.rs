@@ -61,6 +61,7 @@ mod resolved_style;
 mod scrolling;
 mod selection;
 mod shadow;
+mod srcset;
 /// Implementations that interact with servo's style engine
 mod stylo;
 mod stylo_device;

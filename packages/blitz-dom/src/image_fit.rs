@@ -68,6 +68,19 @@ impl BaseDocument {
         self.unfitted_image_bytes
     }
 
+    /// How many bytes of decoded pixels the document's images hold (each image once,
+    /// however many elements show it).
+    pub fn image_bytes(&self) -> usize {
+        let mut seen = std::collections::HashSet::new();
+        self.image_cache
+            .values()
+            .filter_map(|image| match image {
+                ImageData::Raster(image) if seen.insert(image.data.id()) => Some(image.data.len()),
+                _ => None,
+            })
+            .sum()
+    }
+
     /// Scale the pixels of each `<img>` to the size its box shows (see the module docs).
     /// Runs after layout, when the boxes are known.
     pub(crate) fn fit_images(&mut self) {

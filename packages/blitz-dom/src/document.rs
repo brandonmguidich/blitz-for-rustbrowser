@@ -1966,12 +1966,12 @@ impl BaseDocument {
 
     /// The focus fix-up rule (<https://html.spec.whatwg.org/#focus-fixup-rule>): when the
     /// focussed element is no longer rendered (it or an ancestor in the flat tree has
-    /// `display: none`, or it isn't slotted any more), the focus goes back to the
-    /// document. Called after each style pass. Returns the element that lost the focus,
+    /// `display: none`, or it isn't slotted any more) or has become a disabled form
+    /// control, the focus goes back to the document. Called after each style pass. Returns the element that lost the focus,
     /// which [`Self::take_focus_fix_up`] hands to the host so it can fire `blur`.
     pub fn fix_up_focus(&mut self) -> Option<NodeId> {
         let focussed = self.focus_node_id?;
-        if self.is_rendered(focussed) {
+        if self.is_rendered(focussed) && !self.is_disabled(focussed) {
             return None;
         }
         self.clear_focus();
@@ -1983,6 +1983,49 @@ impl BaseDocument {
     /// fires `blur` and `focusout` at it.
     pub fn take_focus_fix_up(&mut self) -> Option<NodeId> {
         self.focus_fixed_up.take()
+    }
+
+    /// Whether `node_id` is a disabled form control
+    /// (<https://html.spec.whatwg.org/#concept-fe-disabled>): one with a `disabled`
+    /// attribute, or inside a `<fieldset disabled>` (the fieldset's first `<legend>`
+    /// stays enabled).
+    fn is_disabled(&self, node_id: NodeId) -> bool {
+        let control = |node: &Node, names: &[LocalName]| {
+            node.element_data()
+                .is_some_and(|element| names.contains(&element.name.local))
+        };
+        let node = &self.nodes[node_id];
+        let controls = [
+            local_name!("button"),
+            local_name!("input"),
+            local_name!("select"),
+            local_name!("textarea"),
+            local_name!("fieldset"),
+        ];
+        if !control(node, &controls) {
+            return false;
+        }
+        if node.attr(local_name!("disabled")).is_some() {
+            return true;
+        }
+        let mut child = node_id;
+        while let Some(parent_id) = self.nodes[child].parent {
+            let parent = &self.nodes[parent_id];
+            if control(parent, &[local_name!("fieldset")])
+                && parent.attr(local_name!("disabled")).is_some()
+            {
+                let first_legend = parent
+                    .children
+                    .iter()
+                    .copied()
+                    .find(|id| control(&self.nodes[*id], &[local_name!("legend")]));
+                if first_legend != Some(child) {
+                    return true;
+                }
+            }
+            child = parent_id;
+        }
+        false
     }
 
     /// Whether `node_id` generates a box: it is in the flat tree of the document and

@@ -434,6 +434,11 @@ pub struct BaseDocument {
     /// Tracks in-flight image requests. When an image is being fetched, additional
     /// requests for the same URL are queued here instead of starting new fetches.
     pub(crate) pending_images: HashMap<String, PendingImage>,
+    /// The `<img>` elements whose pixels are kept at their displayed size (`image_fit.rs`).
+    pub(crate) fitted_images: Vec<NodeId>,
+    /// Bytes of image pixels that arrived since the last fit (see
+    /// [`BaseDocument::unfitted_image_bytes`]).
+    pub(crate) unfitted_image_bytes: usize,
 
     /// Nodes whose `background-image`/`mask-image` layers need flushing to
     /// dedicated storage on the node because their style changed (populated by
@@ -649,6 +654,8 @@ impl BaseDocument {
             deferred_construction_nodes: Vec::new(),
             image_cache: HashMap::new(),
             pending_images: HashMap::new(),
+            fitted_images: Vec::new(),
+            unfitted_image_bytes: 0,
             pending_style_image_nodes: Vec::new(),
             shadow_roots: HashSet::new(),
             dirty_shadow_roots: HashSet::new(),
@@ -874,13 +881,35 @@ impl BaseDocument {
         }
     }
 
-    /// Whether `node_id` is an in-document element whose current image source
-    /// resolves to `request_url`.
+    /// The source an image element loads now: for an `<img>` the candidate of `srcset`
+    /// that fits the viewport, or else `src` (which pages set to their largest file: see
+    /// `srcset.rs`); for an SVG image its href.
+    pub(crate) fn image_source<'a>(&self, element: &'a ElementData) -> Option<&'a str> {
+        let chosen = element
+            .attr(local_name!("srcset"))
+            .filter(|_| element.is_html_img())
+            .and_then(|srcset| {
+                let scale = self.viewport.scale();
+                let viewport_width = self.viewport.window_size.0 as f32 / scale;
+                crate::srcset::select_source(
+                    srcset,
+                    element.attr(local_name!("sizes")),
+                    viewport_width,
+                    scale,
+                )
+            });
+        chosen.or_else(|| element.image_source_attr())
+    }
+
+    /// Whether `node_id` is an element whose current image source resolves to
+    /// `request_url`. It is in the document, or an `<img>`, which loads while detached too.
     fn node_matches_image_url(&self, node_id: NodeId, request_url: &str) -> bool {
         self.get_node(node_id)
-            .filter(|node| node.flags.is_in_document())
-            .and_then(|node| node.element_data())
-            .and_then(|el| el.image_source_attr())
+            .and_then(|node| {
+                let element = node.element_data()?;
+                (node.flags.is_in_document() || element.is_html_img()).then_some(element)
+            })
+            .and_then(|el| self.image_source(el))
             .filter(|src| !src.is_empty())
             .and_then(|src| self.resolve_url(src))
             .is_some_and(|resolved| resolved.as_str() == request_url)
@@ -1932,9 +1961,15 @@ impl BaseDocument {
                 self.stylist
                     .force_stylesheet_origins_dirty(style::stylesheets::OriginSet::all());
             }
-            Resource::Image(_kind, width, height, image_data) => {
-                // Create the ImageData and cache it
-                let image = ImageData::Raster(RasterImageData::new(width, height, image_data));
+            Resource::Image(_kind, width, height, image_data, encoded) => {
+                // Create the ImageData and cache it. The file is kept only for images
+                // that may later be stored at their displayed size.
+                let image =
+                    ImageData::Raster(if crate::image_fit::is_worth_fitting(width, height) {
+                        RasterImageData::with_encoded(width, height, image_data, encoded)
+                    } else {
+                        RasterImageData::new(width, height, image_data)
+                    });
                 self.apply_loaded_image(&res.request_url, res.request_id, image);
             }
             #[cfg(feature = "svg")]
@@ -2043,6 +2078,7 @@ impl BaseDocument {
                     if is_html_img {
                         self.queue_ua_event(node_id, DomEventData::Load, timestamp);
                     }
+                    self.track_image_fit(node_id);
                 }
                 ImageType::Background(idx) | ImageType::Mask(idx) => {
                     let Some(node) = self.get_node_mut(node_id) else {

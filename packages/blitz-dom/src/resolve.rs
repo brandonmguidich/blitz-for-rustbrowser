@@ -138,6 +138,10 @@ impl BaseDocument {
         self.queue_scrollend_events();
         self.check_resize_observers();
         timer.record_time("layout");
+
+        // Now that the boxes are known, keep each image's pixels at the size it is shown at
+        self.fit_images();
+        timer.record_time("images");
         self.nodes.bump_geometry_generation();
 
         // Resolve transforms

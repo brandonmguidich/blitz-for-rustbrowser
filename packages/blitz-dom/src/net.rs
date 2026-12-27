@@ -47,7 +47,8 @@ pub(crate) fn stylesheet_request(mut request: Request) -> Request {
 
 #[derive(Clone, Debug)]
 pub enum Resource {
-    Image(ImageType, u32, u32, Arc<Vec<u8>>),
+    /// A decoded image: its kind, width, height, RGBA8 pixels and the file they came from
+    Image(ImageType, u32, u32, Arc<Vec<u8>>, Bytes),
     #[cfg(feature = "svg")]
     Svg(ImageType, crate::node::SvgImageData),
     Css(DocumentStyleSheet),
@@ -605,6 +606,7 @@ impl ImageHandler {
                     width,
                     height,
                     Arc::new(raw_rgba8_data),
+                    bytes,
                 ));
             }
             Err(e) => e.to_string(),

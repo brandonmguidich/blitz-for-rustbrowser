@@ -108,3 +108,7 @@ thread_local = { workspace = true, optional = true }
 # to prevent debug builds from panicking.
 [target.'cfg(any(target_vendor = "apple"))'.dependencies]
 objc2 = { version = "0.6", features = ["disable-encoding-assertions"] }
+
+[dev-dependencies]
+# The image_fit tests decode a PNG; applications choose their own formats.
+image = { workspace = true, features = ["png"] }

@@ -538,14 +538,17 @@ impl ElementCx<'_, '_> {
             (self.box_rect(layer.origin), self.transform)
         };
 
-        let image_width = image_data.width as f64;
-        let image_height = image_data.height as f64;
+        // The layer is sized by the image's own dimensions and drawn from the pixels
+        // held, which are fewer when an `<img>` showing the same image had them scaled
+        // down (blitz-dom's image_fit).
+        let image_width = image_data.data_width as f64;
+        let image_height = image_data.data_height as f64;
 
         let (bg_pos, bg_size) = compute_layer_position_and_size(
             layer,
             origin_rect.width() / self.scale,
             origin_rect.height() / self.scale,
-            BackgroundSizeComputeMode::Size(image_width as f32, image_height as f32),
+            BackgroundSizeComputeMode::Size(image_data.width as f32, image_data.height as f32),
         );
 
         let bg_pos = (bg_pos.to_vec2() * self.scale).to_point();

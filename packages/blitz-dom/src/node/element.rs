@@ -1,3 +1,4 @@
+use blitz_traits::net::Bytes;
 use blitz_traits::node_id::NodeId;
 use cssparser::Parser;
 use kurbo::{Affine, Rect as KurboRect};
@@ -943,14 +944,28 @@ impl ElementData {
     }
 }
 
-#[derive(Debug, Clone, PartialEq)]
+/// A decoded bitmap image.
+///
+/// `width` and `height` are the image's own (intrinsic) size, which layout and scripts
+/// see. The pixels in `data` may be fewer: an `<img>` shown smaller than its image keeps
+/// only the pixels it shows (see `image_fit.rs`), and `data_width` × `data_height` says
+/// how many those are. Painting scales from the data size.
+#[derive(Debug, Clone)]
 pub struct RasterImageData {
-    /// The width of the image
+    /// The intrinsic width of the image
     pub width: u32,
-    /// The height of the image
+    /// The intrinsic height of the image
     pub height: u32,
-    /// The raw image data in RGBA8 format
+    /// The raw image data in RGBA8 format, `data_width` × `data_height` pixels
     pub data: Blob<u8>,
+    /// The width of `data` in pixels (at most `width`)
+    pub data_width: u32,
+    /// The height of `data` in pixels (at most `height`)
+    pub data_height: u32,
+    /// The image file the pixels were decoded from, kept for images large enough to be
+    /// worth storing at their displayed size, so that they can be decoded again when
+    /// they are shown larger.
+    pub encoded: Option<Bytes>,
 }
 impl RasterImageData {
     pub fn new(width: u32, height: u32, data: Arc<Vec<u8>>) -> Self {
@@ -958,7 +973,26 @@ impl RasterImageData {
             width,
             height,
             data: Blob::new(data),
+            data_width: width,
+            data_height: height,
+            encoded: None,
         }
+    }
+
+    /// Like [`RasterImageData::new`], keeping the file the image was decoded from.
+    pub fn with_encoded(width: u32, height: u32, data: Arc<Vec<u8>>, encoded: Bytes) -> Self {
+        Self {
+            encoded: Some(encoded),
+            ..Self::new(width, height, data)
+        }
+    }
+}
+impl PartialEq for RasterImageData {
+    fn eq(&self, other: &Self) -> bool {
+        // The same pixels have the same blob; comparing the bytes would cost megabytes.
+        self.width == other.width
+            && self.height == other.height
+            && self.data.id() == other.data.id()
     }
 }
 

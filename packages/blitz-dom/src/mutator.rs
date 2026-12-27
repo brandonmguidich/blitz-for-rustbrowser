@@ -1653,23 +1653,7 @@ impl<'doc> DocumentMutator<'doc> {
             return;
         };
         let is_html_img = element.is_html_img();
-        // For an `<img>`, the candidate of `srcset` that fits the viewport, or else `src`
-        // (which pages set to their largest file: see `srcset.rs`).
-        let viewport = self.doc.viewport();
-        let scale = viewport.scale();
-        let viewport_width = viewport.window_size.0 as f32 / scale;
-        let chosen = element
-            .attr(local_name!("srcset"))
-            .filter(|_| is_html_img)
-            .and_then(|srcset| {
-                crate::srcset::select_source(
-                    srcset,
-                    element.attr(local_name!("sizes")),
-                    viewport_width,
-                    scale,
-                )
-            });
-        let raw_src = chosen.or_else(|| element.image_source_attr());
+        let raw_src = self.doc.image_source(element);
         let has_src = raw_src.is_some();
         let Some(src) = raw_src
             .filter(|src| !src.is_empty())
@@ -1706,6 +1690,7 @@ impl<'doc> DocumentMutator<'doc> {
                     timestamp,
                 );
             }
+            self.doc.track_image_fit(target_id);
             return;
         }
 

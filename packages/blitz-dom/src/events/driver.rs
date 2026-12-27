@@ -104,12 +104,15 @@ impl<'doc, Handler: EventHandler> EventDriver<'doc, Handler> {
         let is_mouse = event.is_mouse();
 
         if let Some(target) = prev_hover_node_id {
-            self.handle_dom_event(DomEvent::new(
-                target,
-                DomEventData::PointerOut(event.clone()),
-            ));
+            self.handle_dom_event(
+                DomEvent::new(target, DomEventData::PointerOut(event.clone()))
+                    .with_related_target(hover_node_id),
+            );
             if is_mouse {
-                self.handle_dom_event(DomEvent::new(target, DomEventData::MouseOut(event.clone())));
+                self.handle_dom_event(
+                    DomEvent::new(target, DomEventData::MouseOut(event.clone()))
+                        .with_related_target(hover_node_id),
+                );
             }
 
             // Send an mouseleave event to all old elements on the chain
@@ -118,30 +121,30 @@ impl<'doc, Handler: EventHandler> EventDriver<'doc, Handler> {
                 .unwrap_or(&[])
                 .iter()
             {
-                self.handle_dom_event(DomEvent::new(
-                    *node_id,
-                    DomEventData::PointerLeave(event.clone()),
-                ));
+                self.handle_dom_event(
+                    DomEvent::new(*node_id, DomEventData::PointerLeave(event.clone()))
+                        .with_related_target(hover_node_id),
+                );
                 if is_mouse {
-                    self.handle_dom_event(DomEvent::new(
-                        *node_id,
-                        DomEventData::MouseLeave(event.clone()),
-                    ));
+                    self.handle_dom_event(
+                        DomEvent::new(*node_id, DomEventData::MouseLeave(event.clone()))
+                            .with_related_target(hover_node_id),
+                    );
                 }
             }
         }
 
         if let Some(target) = hover_node_id {
-            self.handle_dom_event(DomEvent::new(
-                target,
-                DomEventData::PointerOver(event.clone()),
-            ));
+            self.handle_dom_event(
+                DomEvent::new(target, DomEventData::PointerOver(event.clone()))
+                    .with_related_target(prev_hover_node_id),
+            );
 
             if is_mouse {
-                self.handle_dom_event(DomEvent::new(
-                    target,
-                    DomEventData::MouseOver(event.clone()),
-                ));
+                self.handle_dom_event(
+                    DomEvent::new(target, DomEventData::MouseOver(event.clone()))
+                        .with_related_target(prev_hover_node_id),
+                );
             }
 
             // Send an mouseenter event to all new elements on the chain
@@ -150,16 +153,16 @@ impl<'doc, Handler: EventHandler> EventDriver<'doc, Handler> {
                 .unwrap_or(&[])
                 .iter()
             {
-                self.handle_dom_event(DomEvent::new(
-                    *node_id,
-                    DomEventData::PointerEnter(event.clone()),
-                ));
+                self.handle_dom_event(
+                    DomEvent::new(*node_id, DomEventData::PointerEnter(event.clone()))
+                        .with_related_target(prev_hover_node_id),
+                );
 
                 if is_mouse {
-                    self.handle_dom_event(DomEvent::new(
-                        *node_id,
-                        DomEventData::MouseEnter(event.clone()),
-                    ));
+                    self.handle_dom_event(
+                        DomEvent::new(*node_id, DomEventData::MouseEnter(event.clone()))
+                            .with_related_target(prev_hover_node_id),
+                    );
                 }
             }
         }

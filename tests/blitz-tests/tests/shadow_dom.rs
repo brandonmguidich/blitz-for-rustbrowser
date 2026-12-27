@@ -605,3 +605,133 @@ fn cloning_a_host_copies_a_clonable_shadow_root() {
 fn BLACK() -> AbsoluteColor {
     AbsoluteColor::srgb_legacy(0, 0, 0, 1.0)
 }
+
+#[test]
+fn an_autofocus_element_is_the_focus_delegate() {
+    let mut doc = layout_doc(
+        r#"<div id="host"><template shadowrootmode="open" shadowrootdelegatesfocus>
+            <input id="first">
+            <span id="inert" autofocus>not focusable</span>
+            <input id="wanted" autofocus>
+        </template></div>
+        <div id="plain"><template shadowrootmode="open" shadowrootdelegatesfocus>
+            <input id="only">
+        </template></div>"#,
+    );
+    let host = find(&doc, "host");
+    assert_eq!(doc.focus_delegate(host), Some(find(&doc, "wanted")));
+    // (The parser has focussed it already, as the document's autofocus element.)
+    doc.clear_focus();
+    assert!(doc.set_focus_to(host));
+    assert_eq!(doc.focussed_element(), Some(find(&doc, "wanted")));
+    // Without one, the first focusable element is.
+    assert_eq!(
+        doc.focus_delegate(find(&doc, "plain")),
+        Some(find(&doc, "only"))
+    );
+}
+
+#[test]
+fn tab_order_puts_positive_tabindex_first_within_each_scope() {
+    let mut doc = layout_doc(
+        r#"<input id="a">
+        <input id="b" tabindex="2">
+        <div id="host" tabindex="1"><template shadowrootmode="open">
+            <input id="s1">
+            <slot></slot>
+            <input id="s2" tabindex="1">
+        </template><input id="light" tabindex="5"></div>
+        <input id="c" tabindex="2">
+        <input id="skipped" tabindex="-1">
+        <div id="out" tabindex="-1"><template shadowrootmode="open"><input id="hidden"></template></div>
+        <input id="d" tabindex="1">"#,
+    );
+    let names = |doc: &BaseDocument| -> Vec<String> {
+        doc.sequential_focus_order()
+            .into_iter()
+            .map(|id| {
+                let node = doc.get_node(id).unwrap();
+                node.attr(blitz_dom::local_name!("id")).unwrap().to_string()
+            })
+            .collect()
+    };
+    // tabindex 1 (host, then its scope: s2 first, then s1 and the slotted input), d,
+    // then tabindex 2 in tree order, then the rest.
+    assert_eq!(
+        names(&doc),
+        ["host", "s2", "s1", "light", "d", "b", "c", "a"]
+    );
+
+    // Tab walks that order and wraps around; Shift+Tab walks it backwards.
+    let mut walked = Vec::new();
+    for _ in 0..9 {
+        let id = doc.focus_next_node().unwrap();
+        let node = doc.get_node(id).unwrap();
+        walked.push(node.attr(blitz_dom::local_name!("id")).unwrap().to_string());
+    }
+    assert_eq!(
+        walked,
+        ["host", "s2", "s1", "light", "d", "b", "c", "a", "host"]
+    );
+    assert_eq!(doc.focus_prev_node(), Some(find(&doc, "a")));
+    assert_eq!(doc.focus_prev_node(), Some(find(&doc, "c")));
+
+    // From an element Tab doesn't stop at, it starts from the beginning.
+    let skipped = find(&doc, "skipped");
+    doc.set_focus_to(skipped);
+    assert_eq!(doc.focus_next_node(), Some(find(&doc, "host")));
+}
+
+#[test]
+fn a_hidden_element_loses_the_focus_at_the_next_style_pass() {
+    let mut doc = layout_doc(
+        r#"<style>.gone { display: none } #host:focus { color: rgb(0, 128, 0) }</style>
+        <div id="box"><input id="plain"></div>
+        <div id="host"><template shadowrootmode="open"><input id="inner"></template></div>
+        <div id="slots"><template shadowrootmode="open"><slot name="shown"></slot></template>
+            <input id="slotted" slot="shown"></div>"#,
+    );
+    let class = qual_name!("class");
+    let (plain, inner, slotted) = (
+        find(&doc, "plain"),
+        find(&doc, "inner"),
+        find(&doc, "slotted"),
+    );
+
+    // Nothing happens while the focussed element is rendered.
+    doc.set_focus_to(plain);
+    doc.resolve(0.0);
+    assert_eq!(doc.focussed_element(), Some(plain));
+    assert_eq!(doc.take_focus_fix_up(), None);
+
+    // An ancestor goes away.
+    let hidden_box = find(&doc, "box");
+    doc.mutate()
+        .set_attribute(hidden_box, class.clone(), "gone");
+    doc.resolve(0.0);
+    assert_eq!(doc.focussed_element(), None);
+    assert_eq!(doc.take_focus_fix_up(), Some(plain));
+    assert_eq!(doc.take_focus_fix_up(), None, "reported once");
+
+    // The host of the focussed element's shadow tree goes away: the host stops
+    // matching :focus too.
+    let host = find(&doc, "host");
+    doc.set_focus_to(inner);
+    doc.resolve(0.0);
+    assert_eq!(color(&doc, "host"), GREEN());
+    doc.mutate().set_attribute(host, class, "gone");
+    doc.resolve(0.0);
+    assert_eq!(doc.focussed_element(), None);
+    assert_eq!(doc.take_focus_fix_up(), Some(inner));
+    assert_eq!(doc.active_element_in(None), None);
+
+    // A slotted element that loses its slot isn't rendered either.
+    doc.set_focus_to(slotted);
+    doc.resolve(0.0);
+    assert_eq!(doc.focussed_element(), Some(slotted));
+    doc.mutate()
+        .set_attribute(slotted, qual_name!("slot"), "nowhere");
+    doc.resolve(0.0);
+    assert_eq!(doc.focussed_element(), None);
+    assert_eq!(doc.take_focus_fix_up(), Some(slotted));
+}

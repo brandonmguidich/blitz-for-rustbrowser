@@ -301,6 +301,9 @@ pub struct BaseDocument {
     /// The shadow hosts that match `:focus` because the focussed node is inside their
     /// shadow trees, innermost first.
     pub(crate) focus_hosts: Vec<NodeId>,
+    /// The element that lost the focus to the focus fix-up ([`Self::fix_up_focus`]) and
+    /// whose `blur` the host hasn't fired yet ([`Self::take_focus_fix_up`]).
+    pub(crate) focus_fixed_up: Option<NodeId>,
     /// The node which is currently active (if any)
     pub(crate) active_node_id: Option<NodeId>,
     /// The node which recieved a mousedown event (if any)
@@ -534,6 +537,7 @@ impl BaseDocument {
             last_client_pointer_position: None,
             focus_node_id: None,
             focus_hosts: Vec::new(),
+            focus_fixed_up: None,
             active_node_id: None,
             mousedown_node_id: None,
             has_active_animations: false,
@@ -1854,23 +1858,152 @@ impl BaseDocument {
         }
     }
 
+    /// Move focus to the next node in sequential focus navigation order (Tab), wrapping
+    /// around at the end.
     pub fn focus_next_node(&mut self) -> Option<NodeId> {
-        let focussed_node_id = self.get_focussed_node_id()?;
-        let id = self.next_node(&self.nodes[focussed_node_id], |node| {
-            node.is_focussable() && !self.delegates_focus(node.id)
-        })?;
+        self.focus_in_tab_order(false)
+    }
+
+    /// Move focus to the previous node in sequential focus navigation order (Shift+Tab),
+    /// wrapping around at the start.
+    pub fn focus_prev_node(&mut self) -> Option<NodeId> {
+        self.focus_in_tab_order(true)
+    }
+
+    fn focus_in_tab_order(&mut self, backwards: bool) -> Option<NodeId> {
+        let order = self.sequential_focus_order();
+        let current = self
+            .focus_node_id
+            .and_then(|id| order.iter().position(|other| *other == id));
+        let index = match (current, backwards) {
+            (Some(index), false) => (index + 1) % order.len(),
+            (Some(index), true) => (index + order.len() - 1) % order.len(),
+            // Nothing focussed, or something Tab doesn't reach: start from an end.
+            (None, false) => 0,
+            (None, true) => order.len().checked_sub(1)?,
+        };
+        let id = *order.get(index)?;
         self.set_focus_to(id);
         Some(id)
     }
 
-    /// Move focus to the previous focussable node in the document
-    pub fn focus_prev_node(&mut self) -> Option<NodeId> {
-        let focussed_node_id = self.get_focussed_node_id()?;
-        let id = self.prev_node(&self.nodes[focussed_node_id], |node| {
-            node.is_focussable() && !self.delegates_focus(node.id)
-        })?;
-        self.set_focus_to(id);
-        Some(id)
+    /// The elements Tab stops at, in order
+    /// (<https://html.spec.whatwg.org/#sequential-focus-navigation-order>).
+    ///
+    /// The document, each shadow tree and each slot with assigned nodes is a scope of its
+    /// own. Within a scope, elements with a positive `tabindex` come first, lowest value
+    /// first, then the rest in tree order; a shadow host or slot stands where its own
+    /// `tabindex` puts it and is followed by everything in its scope. A host with a
+    /// negative `tabindex` takes its shadow tree out of the order, and a host that
+    /// delegates focus isn't a stop itself.
+    pub fn sequential_focus_order(&self) -> Vec<NodeId> {
+        let mut order = Vec::new();
+        let root = self.root_node();
+        self.focus_scope_order(&root.children, &mut order);
+        order
+    }
+
+    /// Append the tab order of the scope made of `roots` and their descendants.
+    fn focus_scope_order(&self, roots: &[NodeId], order: &mut Vec<NodeId>) {
+        /// What stands at one place in a scope's order.
+        enum Stop {
+            /// A focusable element.
+            Element(NodeId),
+            /// A shadow host: itself (when it is a stop) and then its shadow tree.
+            Host(NodeId),
+            /// A slot: the nodes assigned to it.
+            Slot(NodeId),
+        }
+        let mut stops: Vec<(i32, Stop)> = Vec::new();
+        let mut stack: Vec<NodeId> = roots.iter().rev().copied().collect();
+        while let Some(id) = stack.pop() {
+            let node = &self.nodes[id];
+            let Some(element) = node.element_data() else {
+                stack.extend(node.children.iter().rev().copied());
+                continue;
+            };
+            let tabindex = element
+                .attr_parsed::<i32>(local_name!("tabindex"))
+                .unwrap_or(0);
+            if node.shadow_root().is_some() {
+                // Its light children are reached through the slots they are assigned to.
+                if tabindex >= 0 {
+                    stops.push((tabindex, Stop::Host(id)));
+                }
+                continue;
+            }
+            if !element.assigned_nodes.is_empty() {
+                stops.push((0, Stop::Slot(id)));
+                continue;
+            }
+            if node.is_focussable() {
+                stops.push((tabindex, Stop::Element(id)));
+            }
+            stack.extend(node.children.iter().rev().copied());
+        }
+        // Positive values first, in ascending order; the sort is stable, so equal values
+        // keep tree order.
+        stops.sort_by_key(|(tabindex, _)| if *tabindex > 0 { *tabindex } else { i32::MAX });
+        for (_, stop) in stops {
+            match stop {
+                Stop::Element(id) => order.push(id),
+                Stop::Host(id) => {
+                    if self.nodes[id].is_focussable() && !self.delegates_focus(id) {
+                        order.push(id);
+                    }
+                    if let Some(root_id) = self.nodes[id].shadow_root() {
+                        self.focus_scope_order(&self.nodes[root_id].children, order);
+                    }
+                }
+                Stop::Slot(id) => {
+                    if let Some(element) = self.nodes[id].element_data() {
+                        self.focus_scope_order(&element.assigned_nodes, order);
+                    }
+                }
+            }
+        }
+    }
+
+    /// The focus fix-up rule (<https://html.spec.whatwg.org/#focus-fixup-rule>): when the
+    /// focussed element is no longer rendered (it or an ancestor in the flat tree has
+    /// `display: none`, or it isn't slotted any more), the focus goes back to the
+    /// document. Called after each style pass. Returns the element that lost the focus,
+    /// which [`Self::take_focus_fix_up`] hands to the host so it can fire `blur`.
+    pub fn fix_up_focus(&mut self) -> Option<NodeId> {
+        let focussed = self.focus_node_id?;
+        if self.is_rendered(focussed) {
+            return None;
+        }
+        self.clear_focus();
+        self.focus_fixed_up = Some(focussed);
+        Some(focussed)
+    }
+
+    /// The element that last lost the focus to [`Self::fix_up_focus`], once: the host
+    /// fires `blur` and `focusout` at it.
+    pub fn take_focus_fix_up(&mut self) -> Option<NodeId> {
+        self.focus_fixed_up.take()
+    }
+
+    /// Whether `node_id` generates a box: it is in the flat tree of the document and
+    /// neither it nor a flat-tree ancestor has `display: none`.
+    fn is_rendered(&self, node_id: NodeId) -> bool {
+        let mut current = node_id;
+        loop {
+            let node = &self.nodes[current];
+            // (Stylo's own test: Taffy's conversion counts `display: contents`, which
+            // slots have, as none.)
+            let hidden = node
+                .primary_styles()
+                .is_some_and(|styles| styles.get_box().display.is_none());
+            if hidden {
+                return false;
+            }
+            match node.flat_parent() {
+                Some(parent) => current = parent,
+                None => return matches!(node.data, NodeData::Document(_)),
+            }
+        }
     }
 
     /// Clear the focussed node
@@ -1897,9 +2030,23 @@ impl BaseDocument {
 
     /// The "focus delegate" of shadow host `host_id`
     /// (<https://html.spec.whatwg.org/#focus-delegate>): the first focusable element in
-    /// its shadow tree in tree order, looking inside nested hosts that delegate focus too.
+    /// its shadow tree with an `autofocus` attribute, or else the first focusable one in
+    /// tree order, looking inside nested hosts that delegate focus too.
     pub fn focus_delegate(&self, host_id: NodeId) -> Option<NodeId> {
         let root_id = self.nodes[host_id].shadow_root()?;
+        // The autofocus delegate comes first: the first focusable element in the shadow
+        // tree with an `autofocus` attribute.
+        let mut stack: Vec<NodeId> = self.nodes[root_id].children.iter().rev().copied().collect();
+        while let Some(id) = stack.pop() {
+            let node = &self.nodes[id];
+            let autofocus = node
+                .element_data()
+                .is_some_and(|element| element.has_attr(local_name!("autofocus")));
+            if autofocus && node.is_focussable_by_script() {
+                return Some(id);
+            }
+            stack.extend(node.children.iter().rev().copied());
+        }
         let mut stack: Vec<NodeId> = self.nodes[root_id].children.iter().rev().copied().collect();
         while let Some(id) = stack.pop() {
             let node = &self.nodes[id];

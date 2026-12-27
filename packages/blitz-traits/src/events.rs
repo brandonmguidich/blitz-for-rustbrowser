@@ -92,6 +92,10 @@ pub struct DomEvent {
 
     pub data: DomEventData,
     pub request_redraw: bool,
+    /// The event's secondary target (`relatedTarget`): for `mouseover`/`mouseenter` (and
+    /// their pointer events) the node the pointer left, for `mouseout`/`mouseleave` the
+    /// node it entered. `None` for other events, and when there is no such node.
+    pub related_target: Option<NodeId>,
 }
 
 impl DomEvent {
@@ -102,7 +106,14 @@ impl DomEvent {
             cancelable: data.cancelable(),
             data,
             request_redraw: false,
+            related_target: None,
         }
+    }
+
+    /// The same event with [`Self::related_target`] set.
+    pub fn with_related_target(mut self, related_target: Option<NodeId>) -> Self {
+        self.related_target = related_target;
+        self
     }
 
     /// Returns the name of the event ("click", "mouseover", "keypress", etc)

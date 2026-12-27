@@ -406,6 +406,19 @@ impl ScriptDocument {
         scripts
     }
 
+    /// The focus fix-up of the HTML standard's "update the rendering", once per turn of
+    /// the event loop: a focused element that is no longer rendered, or is now disabled,
+    /// loses the focus at the next style pass, and then hears `blur` and `focusout`.
+    /// Nothing is styled for it while nothing is focused.
+    fn fix_up_focus(&mut self) -> bool {
+        if self.inner.borrow().focussed_element().is_none() {
+            return false;
+        }
+        self.inner.borrow_mut().resolve_at_frame_time();
+        // The fix-up queued them (`BaseDocument::clear_focus`).
+        self.flush_pending_dom_events()
+    }
+
     fn request_redraw(&self) {
         self.inner.borrow().shell_provider.request_redraw();
     }
@@ -519,6 +532,7 @@ impl Document for ScriptDocument {
             ran = true;
             ran |= self.flush_pending_dom_events();
         }
+        ran |= self.fix_up_focus();
 
         self.arm_timer_thread();
         ran

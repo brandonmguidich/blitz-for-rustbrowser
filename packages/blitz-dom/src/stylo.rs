@@ -556,7 +556,12 @@ impl selectors::Element for BlitzNode<'_> {
         // Handle flags that apply to the parent.
         let parent_flags = flags.for_parent();
         if !parent_flags.is_empty() {
-            if let Some(parent) = self.parent_node() {
+            // A direct child of a shadow root has the root as its parent, and a root
+            // carries no flags: `p:first-child` in a shadow tree's sheet used to panic
+            // here (developer.mozilla.org). Nothing reads a non-element parent's flags
+            // (Stylo asks elements only, through `has_selector_flags`), so there is
+            // nothing to record for a root.
+            if let Some(parent) = self.parent_node().filter(|p| !p.is_shadow_root()) {
                 parent
                     .selector_flags()
                     .set(parent.selector_flags().get() | parent_flags);

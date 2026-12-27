@@ -166,13 +166,11 @@ fn length_px(length: &str, viewport_width: f32) -> Option<f32> {
         (n, 1.0)
     } else if let Some(n) = length.strip_suffix("vw") {
         (n, viewport_width / 100.0)
-    } else if let Some(n) = length
-        .strip_suffix("rem")
-        .or_else(|| length.strip_suffix("em"))
-    {
-        (n, 16.0)
     } else {
-        return None;
+        let n = length
+            .strip_suffix("rem")
+            .or_else(|| length.strip_suffix("em"))?;
+        (n, 16.0)
     };
     number
         .trim()

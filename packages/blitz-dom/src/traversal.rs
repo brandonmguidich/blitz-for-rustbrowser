@@ -1,8 +1,6 @@
 use blitz_traits::node_id::NodeId;
 use std::cmp::Ordering;
 
-use style::dom::TNode as _;
-
 use crate::{BaseDocument, Node};
 
 /// Where a node's flat-tree children ([`Node::flat_children`]) are stored: a shadow
@@ -293,25 +291,31 @@ impl BaseDocument {
         self.nodes[node_id].set_pe_by_index(0, after);
     }
 
+    /// The first node after `start` that `filter` accepts, wrapping around to the start of
+    /// the document. The walk is in flat-tree order ([`Node::flat_children`]), so it goes
+    /// through shadow trees and slotted content as they are rendered, which is the order
+    /// sequential focus navigation uses.
     pub fn next_node(&self, start: &Node, mut filter: impl FnMut(&Node) -> bool) -> Option<NodeId> {
         let start_id = start.id;
         let mut node = start;
         let mut look_in_children = true;
         loop {
             // Next is first child
-            let next = if look_in_children && !node.children.is_empty() {
-                let node_id = node.children[0];
+            let next = if look_in_children && !node.flat_children().is_empty() {
+                let node_id = node.flat_children()[0];
                 &self.nodes[node_id]
             }
             // Next is next sibling or parent
-            else if let Some(parent) = node.parent_node() {
-                let self_idx = parent
-                    .children
+            else if let Some(parent) = node.flat_parent().map(|id| &self.nodes[id]) {
+                let siblings = parent.flat_children();
+                // A slot's own children aren't among its flat children while other nodes
+                // are assigned to it: such a node has no next sibling.
+                let self_idx = siblings
                     .iter()
                     .position(|id| *id == node.id)
-                    .unwrap();
+                    .unwrap_or(siblings.len());
                 // Next is next sibling
-                if let Some(sibling_id) = parent.children.get(self_idx + 1) {
+                if let Some(sibling_id) = siblings.get(self_idx + 1) {
                     look_in_children = true;
                     &self.nodes[*sibling_id]
                 }
@@ -341,7 +345,7 @@ impl BaseDocument {
     /// The node that comes last within `node`'s subtree in document order,
     /// which is what precedes `node`'s successor in reverse order.
     fn deepest_last_descendant<'a>(&'a self, mut node: &'a Node) -> &'a Node {
-        while let Some(last_child_id) = node.children.last() {
+        while let Some(last_child_id) = node.flat_children().last() {
             node = &self.nodes[*last_child_id];
         }
         node
@@ -353,16 +357,13 @@ impl BaseDocument {
         let start_id = start.id;
         let mut node = start;
         loop {
-            let prev = if let Some(parent) = node.parent_node() {
-                let self_idx = parent
-                    .children
-                    .iter()
-                    .position(|id| *id == node.id)
-                    .unwrap();
+            let prev = if let Some(parent) = node.flat_parent().map(|id| &self.nodes[id]) {
+                let siblings = parent.flat_children();
+                let self_idx = siblings.iter().position(|id| *id == node.id).unwrap_or(0);
                 // Previous is the deepest last descendant of the previous
                 // sibling, or the parent when there is no previous sibling
                 if self_idx > 0 {
-                    self.deepest_last_descendant(&self.nodes[parent.children[self_idx - 1]])
+                    self.deepest_last_descendant(&self.nodes[siblings[self_idx - 1]])
                 } else {
                     parent
                 }

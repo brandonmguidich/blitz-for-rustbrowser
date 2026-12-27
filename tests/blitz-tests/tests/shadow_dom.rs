@@ -2,7 +2,7 @@
 //! host's children, and a shadow tree's styles stay inside it (plus `:host` and
 //! `::slotted()`).
 
-use blitz_dom::node::{ShadowRootInit, ShadowRootMode};
+use blitz_dom::node::{ShadowRootInit, ShadowRootMode, SlotAssignmentMode};
 use blitz_dom::{BaseDocument, DocumentConfig, NodeId, qual_name};
 use blitz_html::{HtmlDocument, HtmlProvider};
 use blitz_traits::shell::{ColorScheme, Viewport};
@@ -390,6 +390,215 @@ fn an_adopted_sheet_is_shared_by_every_root_and_its_changes_reach_them_all() {
         GREEN(),
         "now adopted by the document"
     );
+}
+
+#[test]
+fn host_does_not_match_inside_its_own_argument() {
+    let doc = layout_doc(
+        r#"<div id="host" class="a"><template shadowrootmode="open">
+            <style>
+                :host(.a) { color: rgb(0, 128, 0) }
+                :host(:host) { color: rgb(255, 0, 0) }
+                :host(:is(:host)) { color: rgb(255, 0, 0) }
+            </style>
+        </template></div>"#,
+    );
+    assert_eq!(color(&doc, "host"), GREEN());
+}
+
+#[test]
+fn manual_slot_assignment_follows_assign_calls() {
+    let mut doc = layout_doc(
+        r#"<body style="margin:0">
+            <div id="host"><div id="a" style="height:10px"></div><div id="b" style="height:20px"></div></div>
+            <div id="after"></div>
+        </body>"#,
+    );
+    let (host, a, b) = (find(&doc, "host"), find(&doc, "a"), find(&doc, "b"));
+    let (first, second) = {
+        let mut mutator = doc.mutate();
+        let mut init = ShadowRootInit::new(ShadowRootMode::Open);
+        init.slot_assignment = SlotAssignmentMode::Manual;
+        let root = mutator.attach_shadow(host, init).unwrap();
+        let first = mutator.create_element(qual_name!("slot", html), vec![]);
+        let second = mutator.create_element(qual_name!("slot", html), vec![]);
+        mutator.append_children(root, &[first, second]);
+        (first, second)
+    };
+    let assigned = |doc: &BaseDocument, slot: NodeId| {
+        doc.get_node(slot)
+            .unwrap()
+            .element_data()
+            .unwrap()
+            .assigned_nodes
+            .to_vec()
+    };
+    doc.resolve(0.0);
+    assert_eq!(y(&doc, "after"), 0.0, "nothing is assigned by name");
+
+    // The order of the arguments wins over tree order.
+    doc.mutate().assign_slot_manually(first, &[b, a, b]);
+    doc.resolve(0.0);
+    assert_eq!(assigned(&doc, first), vec![b, a]);
+    assert_eq!(y(&doc, "after"), 30.0);
+    assert_eq!(y(&doc, "a"), 20.0, "a renders after b");
+    assert_eq!(doc.take_slotchange_slots(), vec![first]);
+
+    // Assigning a node to another slot takes it from the first.
+    doc.mutate().assign_slot_manually(second, &[a]);
+    doc.resolve(0.0);
+    assert_eq!(assigned(&doc, first), vec![b]);
+    assert_eq!(assigned(&doc, second), vec![a]);
+    assert_eq!(
+        y(&doc, "a"),
+        20.0,
+        "a still renders after b, in the second slot"
+    );
+
+    doc.mutate().assign_slot_manually(first, &[]);
+    doc.resolve(0.0);
+    assert_eq!(y(&doc, "after"), 10.0, "only a is still assigned");
+    assert_eq!(doc.get_node(b).unwrap().assigned_slot, None);
+}
+
+#[test]
+fn part_rules_reach_into_shadow_trees_through_exportparts() {
+    let mut doc = layout_doc(
+        r#"<style>
+            #outer::part(label) { color: rgb(0, 128, 0) }
+            #outer::part(renamed) { color: rgb(0, 128, 0) }
+            #outer::part(hidden) { color: rgb(255, 0, 0) }
+            div { color: rgb(255, 0, 0) }
+        </style>
+        <div id="outer" style="color: black"><template shadowrootmode="open">
+            <span id="direct" part="label other">a</span>
+            <span id="plain">b</span>
+            <div id="inner" style="color: black" exportparts="deep: renamed"><template shadowrootmode="open">
+                <span id="deep" part="deep">c</span>
+                <span id="hidden" part="hidden">d</span>
+            </template></div>
+        </template></div>"#,
+    );
+    assert_eq!(color(&doc, "direct"), GREEN());
+    assert_eq!(color(&doc, "plain"), BLACK());
+    assert_eq!(color(&doc, "deep"), GREEN(), "exported under another name");
+    assert_eq!(color(&doc, "hidden"), BLACK(), "not exported");
+
+    // Changing `part` and `exportparts` restyles.
+    let (plain, inner) = (find(&doc, "plain"), find(&doc, "inner"));
+    doc.mutate()
+        .set_attribute(plain, qual_name!("part"), "label");
+    doc.mutate()
+        .set_attribute(inner, qual_name!("exportparts"), "hidden: renamed");
+    doc.resolve(0.0);
+    assert_eq!(color(&doc, "plain"), GREEN());
+    assert_eq!(color(&doc, "deep"), BLACK());
+    assert_eq!(color(&doc, "hidden"), GREEN());
+}
+
+#[test]
+fn focus_is_delegated_into_the_shadow_tree_and_shows_on_the_host() {
+    let mut doc = layout_doc(
+        r#"<style>#host:focus { color: rgb(0, 128, 0) }</style>
+        <input id="before">
+        <div id="host"><template shadowrootmode="open" shadowrootdelegatesfocus>
+            <span id="text">label</span>
+            <div id="nested"><template shadowrootmode="open" shadowrootdelegatesfocus><input id="first"></template></div>
+            <input id="second">
+        </template></div>
+        <div id="plain"><template shadowrootmode="open"><input id="other"></template></div>
+        <input id="after">"#,
+    );
+    let id = |doc: &BaseDocument, name: &str| find(doc, name);
+    let (host, first, second) = (id(&doc, "host"), id(&doc, "first"), id(&doc, "second"));
+    assert!(doc.delegates_focus(host));
+    assert_eq!(doc.focus_delegate(host), Some(first));
+
+    assert!(doc.set_focus_to(host));
+    assert_eq!(doc.get_focussed_node_id(), Some(first));
+    doc.resolve(0.0);
+    assert_eq!(color(&doc, "host"), GREEN(), "the host matches :focus");
+    // Each tree sees the focus at its own depth.
+    assert_eq!(doc.active_element_in(None), Some(host));
+    let host_root = doc.shadow_root_of(host).unwrap();
+    assert_eq!(
+        doc.active_element_in(Some(host_root)),
+        Some(id(&doc, "nested"))
+    );
+    let plain_root = doc.shadow_root_of(id(&doc, "plain")).unwrap();
+    assert_eq!(doc.active_element_in(Some(plain_root)), None);
+
+    // Focus is already inside: focusing the host again changes nothing.
+    assert!(doc.set_focus_to(second));
+    assert!(!doc.set_focus_to(host));
+    assert_eq!(doc.get_focussed_node_id(), Some(second));
+
+    // Tab order follows the rendered tree, through shadow trees.
+    let before = id(&doc, "before");
+    doc.set_focus_to(before);
+    let mut order = Vec::new();
+    for _ in 0..5 {
+        order.push(doc.focus_next_node().unwrap());
+    }
+    let expected: Vec<NodeId> = ["first", "second", "other", "after", "before"]
+        .iter()
+        .map(|name| id(&doc, name))
+        .collect();
+    assert_eq!(order, expected);
+    assert_eq!(doc.focus_prev_node(), Some(id(&doc, "after")));
+    assert_eq!(doc.focus_prev_node(), Some(id(&doc, "other")));
+
+    doc.resolve(0.0);
+    assert_eq!(color(&doc, "host"), BLACK(), "focus left the host's tree");
+
+    // Removing the focussed element takes `:focus` off its hosts too.
+    doc.set_focus_to(first);
+    doc.resolve(0.0);
+    assert_eq!(color(&doc, "host"), GREEN());
+    doc.mutate().remove_node(first);
+    doc.resolve(0.0);
+    assert_eq!(doc.focussed_element(), None);
+    assert_eq!(color(&doc, "host"), BLACK());
+
+    // An element with a negative tabindex takes delegated focus, though Tab skips it.
+    let text = id(&doc, "text");
+    doc.mutate()
+        .set_attribute(text, qual_name!("tabindex"), "-1");
+    assert_eq!(doc.focus_delegate(host), Some(text));
+    assert!(!doc.get_node(text).unwrap().is_focussable());
+}
+
+#[test]
+fn cloning_a_host_copies_a_clonable_shadow_root() {
+    let mut doc = layout_doc(
+        r#"<body style="margin:0">
+            <div id="yes"><template shadowrootmode="open" shadowrootclonable>
+                <style>div { height: 30px }</style><div></div><slot></slot>
+            </template><p style="margin:0;height:5px"></p></div>
+            <div id="no"><template shadowrootmode="open"><div style="height:30px"></div></template></div>
+            <div id="after"></div>
+        </body>"#,
+    );
+    assert_eq!(y(&doc, "after"), 65.0);
+    let (yes, no, body) = (find(&doc, "yes"), find(&doc, "no"), find(&doc, "after"));
+    let body = doc.get_node(body).unwrap().parent.unwrap();
+    let (yes_clone, no_clone) = {
+        let mut mutator = doc.mutate();
+        let yes_clone = mutator.deep_clone_node(yes);
+        let no_clone = mutator.deep_clone_node(no);
+        mutator.append_children(body, &[yes_clone, no_clone]);
+        (yes_clone, no_clone)
+    };
+    doc.resolve(0.0);
+    assert!(doc.shadow_root_of(yes_clone).is_some());
+    assert!(doc.shadow_root_of(no_clone).is_none());
+    let height = |id: NodeId| doc.get_node(id).unwrap().final_layout().size.height;
+    assert_eq!(
+        height(yes_clone),
+        35.0,
+        "the copy's own style and slot work"
+    );
+    assert_eq!(height(no_clone), 0.0);
 }
 
 #[allow(non_snake_case)]

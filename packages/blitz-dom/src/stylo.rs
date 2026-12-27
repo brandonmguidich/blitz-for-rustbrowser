@@ -602,15 +602,22 @@ impl selectors::Element for BlitzNode<'_> {
         false
     }
 
+    /// For a shadow host: the name inside its shadow tree of the part it exports as
+    /// `name` (`exportparts="inner: name"`).
     fn imported_part(
         &self,
-        _name: &<Self::Impl as selectors::SelectorImpl>::Identifier,
+        name: &<Self::Impl as selectors::SelectorImpl>::Identifier,
     ) -> Option<<Self::Impl as selectors::SelectorImpl>::Identifier> {
-        None
+        let exported = self.data.attr(local_name!("exportparts"))?;
+        crate::shadow::part_mappings(exported)
+            .find(|(_, outer)| *outer == &*name.0)
+            .map(|(inner, _)| AtomIdent::from(inner))
     }
 
-    fn is_part(&self, _name: &<Self::Impl as selectors::SelectorImpl>::Identifier) -> bool {
-        false
+    fn is_part(&self, name: &<Self::Impl as selectors::SelectorImpl>::Identifier) -> bool {
+        self.data
+            .attr(local_name!("part"))
+            .is_some_and(|parts| parts.split_ascii_whitespace().any(|part| part == &*name.0))
     }
 
     fn is_empty(&self) -> bool {
@@ -698,11 +705,35 @@ impl<'a> TElement for BlitzNode<'a> {
     }
 
     fn has_part_attr(&self) -> bool {
-        false
+        self.data.attr(local_name!("part")).is_some()
     }
 
     fn exports_any_part(&self) -> bool {
-        false
+        self.data.attr(local_name!("exportparts")).is_some()
+    }
+
+    fn each_part<F>(&self, mut callback: F)
+    where
+        F: FnMut(&AtomIdent),
+    {
+        if let Some(parts) = self.data.attr(local_name!("part")) {
+            for part in parts.split_ascii_whitespace() {
+                callback(&AtomIdent::from(part));
+            }
+        }
+    }
+
+    fn each_exported_part<F>(&self, name: &AtomIdent, mut callback: F)
+    where
+        F: FnMut(&AtomIdent),
+    {
+        if let Some(exported) = self.data.attr(local_name!("exportparts")) {
+            for (inner, outer) in crate::shadow::part_mappings(exported) {
+                if inner == &*name.0 {
+                    callback(&AtomIdent::from(outer));
+                }
+            }
+        }
     }
 
     fn id(&self) -> Option<&style::Atom> {

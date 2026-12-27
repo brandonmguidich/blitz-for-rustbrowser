@@ -558,6 +558,19 @@ impl Node {
         }
     }
 
+    /// Whether `element.focus()` or a click can focus this node: everything Tab reaches
+    /// ([`Self::is_focussable`]), and elements with a negative `tabindex`, which are
+    /// focusable but left out of sequential navigation.
+    pub fn is_focussable_by_script(&self) -> bool {
+        self.is_focussable()
+            || self.element_data().is_some_and(|element| {
+                !element.has_attr(local_name!("disabled"))
+                    && element
+                        .attr_parsed::<i32>(local_name!("tabindex"))
+                        .is_some()
+            })
+    }
+
     pub fn is_focussable(&self) -> bool {
         self.data
             .downcast_element()

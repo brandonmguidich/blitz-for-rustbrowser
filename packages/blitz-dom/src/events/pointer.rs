@@ -505,6 +505,33 @@ pub(crate) fn handle_pointerdown(
             } else {
                 doc.clear_text_selection();
             }
+            // A press inside a shadow host that delegates focus, on something that takes
+            // no focus itself, focuses the host's focus delegate.
+            let delegating_host = doc
+                .has_shadow_roots()
+                .then(|| {
+                    let mut current = Some(actual_target);
+                    while let Some(id) = current {
+                        if doc.delegates_focus(id) {
+                            return Some(id);
+                        }
+                        if doc.nodes[id].is_focussable_by_script() {
+                            return None;
+                        }
+                        current = doc.nodes[id].flat_parent();
+                    }
+                    None
+                })
+                .flatten();
+            if let Some(host_id) = delegating_host {
+                generate_focus_events(
+                    doc,
+                    &mut |doc| {
+                        doc.set_focus_to(host_id);
+                    },
+                    dispatch_event,
+                );
+            }
         }
         ClickTarget::TextInput {
             content_box_offset,

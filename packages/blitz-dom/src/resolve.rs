@@ -167,6 +167,9 @@ impl BaseDocument {
         // if the hovered node actually changes.
         self.refresh_hover();
 
+        // An element that stopped being rendered can't keep the focus.
+        self.fix_up_focus();
+
         let mut subdoc_is_animating = false;
         for &node_id in &self.sub_document_nodes {
             let node = &mut self.nodes[node_id];

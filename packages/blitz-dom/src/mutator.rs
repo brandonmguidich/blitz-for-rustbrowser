@@ -14,7 +14,6 @@ use crate::layout::damage::ALL_DAMAGE;
 use crate::net::{ResourceHandler, StylesheetHandler};
 use crate::node::{CanvasData, NodeFlags, SpecialElementData};
 use crate::stylo::DeviceChanges;
-use crate::util::ImageType;
 use crate::{
     Attribute, BaseDocument, Document, ElementData, MutationRecord, Node, NodeData, QualName,
     local_name, nsname, qual_name,
@@ -491,6 +490,13 @@ impl DocumentMutator<'_> {
 
         if *attr == local_name!("disabled") && element.can_be_disabled() {
             node.disable();
+            return;
+        }
+
+        // A waiting lazy image whose `loading` changes may have to load now
+        if (tag, attr) == tag_and_attr!("img", "loading") && self.doc.lazy_images.contains(&node_id)
+        {
+            self.load_image(node_id);
             return;
         }
 
@@ -1644,57 +1650,10 @@ impl<'doc> DocumentMutator<'doc> {
         self.doc.stylesheet_generation += 1;
     }
 
-    /// Load the image of an `<img>`, or the href of an SVG `<image>` or `<feImage>`,
-    /// which usvg reads from the image cache when parsing the `<svg>`.
+    /// Load the image of an `<img>`, or of an SVG `<image>` or `<feImage>`; a lazy
+    /// `<img>` waits until it is near the viewport (`lazy_images.rs`).
     fn load_image(&mut self, target_id: NodeId) {
-        self.doc.remove_pending_image_waiter(target_id);
-
-        let Some(element) = self.doc.nodes[target_id].element_data() else {
-            return;
-        };
-        let is_html_img = element.is_html_img();
-        let raw_src = self.doc.image_source(element);
-        let has_src = raw_src.is_some();
-        let Some(src) = raw_src
-            .filter(|src| !src.is_empty())
-            .and_then(|src| self.doc.resolve_url(src))
-        else {
-            if is_html_img {
-                self.doc.nodes[target_id].clear_image_data();
-                if has_src {
-                    let timestamp = self.doc.frame_time();
-                    self.doc.queue_ua_event(
-                        target_id,
-                        blitz_traits::events::DomEventData::Error,
-                        timestamp,
-                    );
-                }
-            }
-            return;
-        };
-
-        // Check cache first
-        if let Some(cached_image) = self.doc.image_cache.get(src.as_str()) {
-            #[cfg(feature = "tracing")]
-            tracing::info!("Loading image {src} from cache");
-            let node = &mut self.doc.nodes[target_id];
-            node.element_data_mut().unwrap().special_data =
-                SpecialElementData::Image(Box::new(cached_image.clone()));
-            node.clear_layout_cache();
-            node.insert_damage(ALL_DAMAGE);
-            if is_html_img {
-                let timestamp = self.doc.frame_time();
-                self.doc.queue_ua_event(
-                    target_id,
-                    blitz_traits::events::DomEventData::Load,
-                    timestamp,
-                );
-            }
-            self.doc.track_image_fit(target_id);
-            return;
-        }
-
-        self.doc.fetch_image(src, target_id, ImageType::Image);
+        self.doc.load_image(target_id, true);
     }
 
     fn load_iframe(&mut self, target_id: NodeId) {

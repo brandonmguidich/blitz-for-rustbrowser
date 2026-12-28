@@ -51,6 +51,7 @@ mod iframe;
 mod image_fit;
 /// Integration of taffy and the DOM.
 mod layout;
+mod lazy_images;
 mod media;
 mod mutation_record;
 mod mutator;

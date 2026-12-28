@@ -141,6 +141,8 @@ impl BaseDocument {
 
         // Now that the boxes are known, keep each image's pixels at the size it is shown at
         self.fit_images();
+        // And which lazy images have come near the viewport
+        self.load_lazy_images();
         timer.record_time("images");
         self.nodes.bump_geometry_generation();
 

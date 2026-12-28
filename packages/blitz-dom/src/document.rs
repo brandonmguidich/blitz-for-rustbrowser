@@ -436,6 +436,11 @@ pub struct BaseDocument {
     /// Bytes of image pixels that arrived since the last fit (see
     /// [`BaseDocument::unfitted_image_bytes`]).
     pub(crate) unfitted_image_bytes: usize,
+    /// The `<img loading="lazy">` elements waiting to come near the viewport
+    /// (`lazy_images.rs`).
+    pub(crate) lazy_images: Vec<NodeId>,
+    /// How far from the viewport, in CSS pixels, a lazy image starts loading.
+    pub(crate) lazy_image_margin: f32,
 
     /// Nodes whose `background-image`/`mask-image` layers need flushing to
     /// dedicated storage on the node because their style changed (populated by
@@ -652,6 +657,8 @@ impl BaseDocument {
             pending_images: HashMap::new(),
             fitted_images: Vec::new(),
             unfitted_image_bytes: 0,
+            lazy_images: Vec::new(),
+            lazy_image_margin: crate::lazy_images::DEFAULT_LAZY_IMAGE_MARGIN,
             pending_style_image_nodes: Vec::new(),
             shadow_roots: HashSet::new(),
             dirty_shadow_roots: HashSet::new(),
@@ -1075,6 +1082,20 @@ impl BaseDocument {
 
     pub(crate) fn on_event_queue_drained(&mut self) {
         self.pending_selectionchange.clear();
+    }
+
+    /// Give back the memory that nodes reserved beyond what they hold: the spare capacity
+    /// of text content and of child lists. A parser appends text in pieces, and each
+    /// append can double the string's allocation, so a freshly parsed document holds
+    /// noticeably more text memory than text. Call it once a document's first parse ends;
+    /// it visits every node, so it is not for hot paths.
+    pub fn release_spare_capacity(&mut self) {
+        for (_, node) in self.nodes.iter_mut() {
+            node.children.shrink_to_fit();
+            if let Some(text) = node.text_data_mut() {
+                text.content.shrink_to_fit();
+            }
+        }
     }
 
     /// Drop the queued `blur`, `focusout`, `focus` and `focusin` events. For hosts whose
@@ -2551,7 +2572,7 @@ impl BaseDocument {
 
     /// Whether `node_id` generates a box: it is in the flat tree of the document and
     /// neither it nor a flat-tree ancestor has `display: none`.
-    fn is_rendered(&self, node_id: NodeId) -> bool {
+    pub(crate) fn is_rendered(&self, node_id: NodeId) -> bool {
         let mut current = node_id;
         loop {
             let node = &self.nodes[current];

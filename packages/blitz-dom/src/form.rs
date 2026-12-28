@@ -443,8 +443,26 @@ fn construct_entry_list(doc: &BaseDocument, form_id: NodeId, submitter_id: NodeI
         // Otherwise, create an entry with name and the value of the field element, and append it to entry list.
         else if let Some(text) = element.text_input_data() {
             create_entry(name, text.editor.text().as_ref().into());
-        } else if let Some(value) = element.attr(local_name!("value")) {
-            create_entry(name, value.into());
+        } else if element.name.local == local_name!("textarea") {
+            // A textarea that was never laid out (a script submits before the first
+            // layout, or it is `display: none`) has no editor yet. Its value is what a
+            // script gave it, which a host without an editor to write to keeps in a
+            // `value` attribute, or else its default: the text inside it.
+            match element.attr(local_name!("value")) {
+                Some(value) => create_entry(name, value.into()),
+                None => create_entry(name, node.text_content().as_str().into()),
+            }
+        } else if matches!(
+            element.name.local,
+            local_name!("input") | local_name!("button")
+        ) {
+            // Likewise for an input without an editor, and for the button that submits:
+            // the `value` attribute, or the empty string. A named field is sent even
+            // when it is empty.
+            create_entry(
+                name,
+                element.attr(local_name!("value")).unwrap_or("").into(),
+            );
         }
     }
     entry_list

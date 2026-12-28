@@ -148,6 +148,7 @@ pub(crate) fn init_element_proto(proto: &JsObject, context: &mut Context) {
         None,
         context,
     );
+    define_method(proto, "setHTMLUnsafe", 1, markup::set_html_unsafe, context);
     // The setter is approximated with `textContent` semantics (no `<br>` insertion)
     define_accessor(
         proto,

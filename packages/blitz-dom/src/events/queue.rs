@@ -46,6 +46,11 @@ impl EventQueue {
         self.events.pop_front()
     }
 
+    /// Keep only the queued events `keep` returns true for.
+    pub(crate) fn retain(&mut self, keep: impl FnMut(&DomEvent) -> bool) {
+        self.events.retain(keep);
+    }
+
     pub(crate) fn is_empty(&self) -> bool {
         self.events.is_empty()
     }

@@ -418,8 +418,10 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
         if node.flags.is_inline_root() {
             if let Some(layout) = &cx.element.inline_layout_data {
                 let layout_box = node.final_layout();
-                let x = (layout_box.padding.left + layout_box.border.left) as f64;
+                let x = (layout_box.padding.left + layout_box.border.left) as f64
+                    - node.scroll_offset().x;
                 let y = (layout_box.padding.top + layout_box.border.top) as f64
+                    - node.scroll_offset().y
                     + layout.block_offset as f64;
                 let text_transform =
                     transform * Affine::translate((x * self.scale, y * self.scale));
@@ -732,9 +734,12 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
                             None,
                             None,
                             |scene| {
-                                // Now that background has been drawn, scroll cx in order to draw our contents
-                                // scrolled. `content_position` is applied on top of `cx.transform`, so it is
-                                // not offset as well.
+                                // Now that background has been drawn, offset pos and cx in order to draw our contents scrolled
+                                let content_position = Point {
+                                    x: content_position.x - node.scroll_offset().x,
+                                    y: content_position.y - node.scroll_offset().y,
+                                };
+
                                 cx.transform = self.scrolled_transform(node, cx.transform);
                                 cx.draw_image(scene);
                                 #[cfg(feature = "svg")]
@@ -791,6 +796,8 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
                 // unreachable!()
             }
             NodeData::Document(_) => {}
+            // Shadow roots have no box: their children are painted as the host's.
+            NodeData::ShadowRoot(_) => {}
             // NodeData::Doctype => {}
             NodeData::Comment { .. } => {} // NodeData::ProcessingInstruction { .. } => {}
         }
@@ -863,8 +870,9 @@ fn to_peniko_image(image: &RasterImageData, quality: peniko::ImageQuality) -> pe
         image: ImageData {
             data: image.data.clone(),
             format: peniko::ImageFormat::Rgba8,
-            width: image.width,
-            height: image.height,
+            // The pixels held, which may be fewer than the image's own size
+            width: image.data_width,
+            height: image.data_height,
             alpha_type: peniko::ImageAlphaType::Alpha,
         },
         sampler: ImageSampler {
@@ -1445,8 +1453,10 @@ impl ElementCx<'_, '_> {
             let x = x + x_offset.px() as f64;
             let y = y + y_offset.px() as f64;
 
-            let x_scale = paint_size.width as f64 / object_size.width as f64;
-            let y_scale = paint_size.height as f64 / object_size.height as f64;
+            // The image is sized by its own dimensions (above) and drawn from the pixels
+            // held, which may have been scaled down to this box (blitz-dom's image_fit).
+            let x_scale = paint_size.width as f64 / image.data_width as f64;
+            let y_scale = paint_size.height as f64 / image.data_height as f64;
             let transform = self
                 .transform
                 .pre_translate(Vec2 { x, y })

@@ -67,6 +67,7 @@ mod interaction_state_canonicalization;
 mod interaction_state_teardown;
 mod keypress;
 mod lang_attribute;
+mod lazy_images;
 mod line_break;
 mod link_cursor;
 mod link_rel_attribute;
@@ -153,3 +154,4 @@ fn all_test_files_are_included() {
         }
     }
 }
+mod shadow_dom;

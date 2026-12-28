@@ -114,6 +114,8 @@ pub fn walk_tree(indent: usize, node: &Node) {
 
         NodeData::Comment { .. } => println!("<!-- COMMENT {id} -->"),
 
+        NodeData::ShadowRoot(_) => println!("#shadow-root {id}"),
+
         NodeData::AnonymousBlock(_) => println!("{id} AnonymousBlock"),
 
         NodeData::Element(data) => {
@@ -199,7 +201,8 @@ fn svg_image_kind(image: &crate::node::ImageData) -> Option<usvg::ImageKind> {
 #[cfg(feature = "svg")]
 fn encode_png(image: &crate::node::RasterImageData) -> Option<Vec<u8>> {
     let mut png = Vec::new();
-    let mut encoder = png::Encoder::new(&mut png, image.width, image.height);
+    // The size of the pixels held, which `image_fit` may have scaled down.
+    let mut encoder = png::Encoder::new(&mut png, image.data_width, image.data_height);
     encoder.set_color(png::ColorType::Rgba);
     encoder.set_depth(png::BitDepth::Eight);
     encoder.set_compression(png::Compression::Fastest);

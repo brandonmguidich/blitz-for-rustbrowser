@@ -105,9 +105,25 @@ impl<'doc, Handler: EventHandler> EventDriver<'doc, Handler> {
         let is_mouse = event.is_mouse();
 
         if let Some(target) = prev_hover_node_id {
-            self.dispatch_input_event(target, DomEventData::PointerOut(event.clone()), timestamp);
+            self.handle_dom_event(
+                DomEvent::new(
+                    target,
+                    DomEventData::PointerOut(event.clone()),
+                    EventDispatchSource::Input,
+                    timestamp,
+                )
+                .with_related_target(hover_node_id),
+            );
             if is_mouse {
-                self.dispatch_input_event(target, DomEventData::MouseOut(event.clone()), timestamp);
+                self.handle_dom_event(
+                    DomEvent::new(
+                        target,
+                        DomEventData::MouseOut(event.clone()),
+                        EventDispatchSource::Input,
+                        timestamp,
+                    )
+                    .with_related_target(hover_node_id),
+                );
             }
 
             // Send an mouseleave event to all old elements on the chain
@@ -116,29 +132,49 @@ impl<'doc, Handler: EventHandler> EventDriver<'doc, Handler> {
                 .unwrap_or(&[])
                 .iter()
             {
-                self.dispatch_input_event(
-                    *node_id,
-                    DomEventData::PointerLeave(event.clone()),
-                    timestamp,
+                self.handle_dom_event(
+                    DomEvent::new(
+                        *node_id,
+                        DomEventData::PointerLeave(event.clone()),
+                        EventDispatchSource::Input,
+                        timestamp,
+                    )
+                    .with_related_target(hover_node_id),
                 );
                 if is_mouse {
-                    self.dispatch_input_event(
-                        *node_id,
-                        DomEventData::MouseLeave(event.clone()),
-                        timestamp,
+                    self.handle_dom_event(
+                        DomEvent::new(
+                            *node_id,
+                            DomEventData::MouseLeave(event.clone()),
+                            EventDispatchSource::Input,
+                            timestamp,
+                        )
+                        .with_related_target(hover_node_id),
                     );
                 }
             }
         }
 
         if let Some(target) = hover_node_id {
-            self.dispatch_input_event(target, DomEventData::PointerOver(event.clone()), timestamp);
+            self.handle_dom_event(
+                DomEvent::new(
+                    target,
+                    DomEventData::PointerOver(event.clone()),
+                    EventDispatchSource::Input,
+                    timestamp,
+                )
+                .with_related_target(prev_hover_node_id),
+            );
 
             if is_mouse {
-                self.dispatch_input_event(
-                    target,
-                    DomEventData::MouseOver(event.clone()),
-                    timestamp,
+                self.handle_dom_event(
+                    DomEvent::new(
+                        target,
+                        DomEventData::MouseOver(event.clone()),
+                        EventDispatchSource::Input,
+                        timestamp,
+                    )
+                    .with_related_target(prev_hover_node_id),
                 );
             }
 
@@ -148,17 +184,25 @@ impl<'doc, Handler: EventHandler> EventDriver<'doc, Handler> {
                 .unwrap_or(&[])
                 .iter()
             {
-                self.dispatch_input_event(
-                    *node_id,
-                    DomEventData::PointerEnter(event.clone()),
-                    timestamp,
+                self.handle_dom_event(
+                    DomEvent::new(
+                        *node_id,
+                        DomEventData::PointerEnter(event.clone()),
+                        EventDispatchSource::Input,
+                        timestamp,
+                    )
+                    .with_related_target(prev_hover_node_id),
                 );
 
                 if is_mouse {
-                    self.dispatch_input_event(
-                        *node_id,
-                        DomEventData::MouseEnter(event.clone()),
-                        timestamp,
+                    self.handle_dom_event(
+                        DomEvent::new(
+                            *node_id,
+                            DomEventData::MouseEnter(event.clone()),
+                            EventDispatchSource::Input,
+                            timestamp,
+                        )
+                        .with_related_target(prev_hover_node_id),
                     );
                 }
             }

@@ -138,6 +138,12 @@ impl BaseDocument {
         self.queue_scrollend_events();
         self.check_resize_observers();
         timer.record_time("layout");
+
+        // Now that the boxes are known, keep each image's pixels at the size it is shown at
+        self.fit_images();
+        // And which lazy images have come near the viewport
+        self.load_lazy_images();
+        timer.record_time("images");
         self.nodes.bump_geometry_generation();
 
         // Resolve transforms
@@ -166,6 +172,9 @@ impl BaseDocument {
         // restyle is picked up on the next resolve pass; a redraw is requested
         // if the hovered node actually changes.
         self.refresh_hover();
+
+        // An element that stopped being rendered can't keep the focus.
+        self.fix_up_focus();
 
         let mut subdoc_is_animating = false;
         for &node_id in &self.sub_document_nodes {

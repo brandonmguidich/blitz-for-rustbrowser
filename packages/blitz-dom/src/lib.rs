@@ -48,9 +48,12 @@ mod form;
 mod html;
 /// Loading of `<iframe>` elements into sub-documents.
 mod iframe;
+mod image_fit;
 /// Integration of taffy and the DOM.
 mod layout;
+mod lazy_images;
 mod media;
+mod mutation_record;
 mod mutator;
 mod query_selector;
 mod resolve;
@@ -59,6 +62,8 @@ mod resolved_style;
 /// Scrolling of nodes and the viewport, and scroll animations.
 mod scrolling;
 mod selection;
+mod shadow;
+mod srcset;
 /// Implementations that interact with servo's style engine
 mod stylo;
 mod stylo_to_cursor_icon;
@@ -101,6 +106,7 @@ pub use markup5ever::{
     local_name, namespace_prefix, namespace_url, ns,
 };
 pub use media::{ParsedMediaQuery, parse_media_query};
+pub use mutation_record::MutationRecord;
 pub use mutator::DocumentMutator;
 pub use node::{Attribute, DocumentData, ElementData, Node, NodeData, TextNodeData};
 pub use parley::FontContext;

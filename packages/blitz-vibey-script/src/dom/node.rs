@@ -87,6 +87,7 @@ fn node_type(this: &JsValue, _: &[JsValue], context: &mut Context) -> JsResult<J
     let doc = ctx.doc.borrow();
     let node_type = match doc.get_node(node_id).map(|node| &node.data) {
         Some(NodeData::Document(_)) => 9,
+        Some(NodeData::ShadowRoot(_)) => 11,
         Some(NodeData::Element(_)) if is_fragment(&doc, node_id) => 11,
         Some(NodeData::Element(_)) | Some(NodeData::AnonymousBlock(_)) => 1,
         Some(NodeData::Text(_)) => 3,
@@ -102,6 +103,7 @@ fn node_name(this: &JsValue, _: &[JsValue], context: &mut Context) -> JsResult<J
     let doc = ctx.doc.borrow();
     let name = match doc.get_node(node_id).map(|node| &node.data) {
         Some(NodeData::Document(_)) => "#document".to_string(),
+        Some(NodeData::ShadowRoot(_)) => "#document-fragment".to_string(),
         // Fragments' special `#document-fragment` name is not uppercased
         Some(NodeData::Element(data)) if is_fragment(&doc, node_id) => data.name.local.to_string(),
         Some(NodeData::Element(data)) | Some(NodeData::AnonymousBlock(data)) => {
@@ -588,7 +590,11 @@ fn clone_node(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResu
             };
             let mut mutr = doc.mutate();
             match src {
-                CloneSrc::Element(name, attrs) => mutr.create_element(name, attrs),
+                CloneSrc::Element(name, attrs) => {
+                    let clone_id = mutr.create_element(name, attrs);
+                    mutr.clone_shadow_root(node_id, clone_id);
+                    clone_id
+                }
                 CloneSrc::Text(content) => mutr.create_text_node(&content),
                 CloneSrc::Other => mutr.create_comment_node(""),
             }

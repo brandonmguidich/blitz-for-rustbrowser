@@ -9,6 +9,18 @@ pub trait HtmlParserProvider {
         html: &str,
     );
 
+    /// Like [`Self::parse_inner_html`], but `<template shadowrootmode>` elements in `html`
+    /// become shadow roots, as `Element.setHTMLUnsafe()` wants. The default implementation
+    /// parses them as ordinary templates.
+    fn parse_html_unsafe<'m, 'doc>(
+        &self,
+        mutr: &'m mut DocumentMutator<'doc>,
+        element_id: NodeId,
+        html: &str,
+    ) {
+        self.parse_inner_html(mutr, element_id, html);
+    }
+
     /// Parse a full HTML document (e.g. the contents of an `<iframe>`).
     ///
     /// The default implementation ignores the HTML and returns an empty document.

@@ -183,7 +183,7 @@ fn parse_search_params(_: &JsValue, args: &[JsValue], context: &mut Context) -> 
     Ok(JsArray::from_iter(pairs, context).into())
 }
 
-fn register_global(context: &mut Context, name: &str, value: JsValue) {
+pub(super) fn register_global(context: &mut Context, name: &str, value: JsValue) {
     context
         .register_global_property(
             JsString::from(name),

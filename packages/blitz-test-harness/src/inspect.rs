@@ -151,6 +151,7 @@ fn write_node(out: &mut String, doc: &blitz_dom::BaseDocument, node: &Node, dept
 
     match &node.data {
         NodeData::Document(_) => writeln!(out, "#document").unwrap(),
+        NodeData::ShadowRoot(_) => writeln!(out, "#shadow-root").unwrap(),
         NodeData::AnonymousBlock(_) => writeln!(out, "#anonymous{geometry}").unwrap(),
         NodeData::Text(data) => {
             let content = data.content.trim();
@@ -176,6 +177,10 @@ fn write_node(out: &mut String, doc: &blitz_dom::BaseDocument, node: &Node, dept
         }
     }
 
+    // A host's shadow tree comes before its children, as in browser dev tools.
+    if let Some(root) = node.shadow_root().and_then(|id| doc.get_node(id)) {
+        write_node(out, doc, root, depth + 1);
+    }
     for child_id in node.children.iter() {
         if let Some(child) = doc.get_node(*child_id) {
             write_node(out, doc, child, depth + 1);

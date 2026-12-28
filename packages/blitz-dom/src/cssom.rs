@@ -23,8 +23,8 @@ use style::servo_arc::Arc as ServoArc;
 use style::shared_lock::{Locked, SharedRwLockReadGuard, ToCssWithGuard};
 use style::stylesheets::keyframes_rule::{Keyframe, KeyframesRule};
 use style::stylesheets::{
-    AllowImportRules, CssRule, CssRuleRef, CssRuleType, CssRuleTypes, CssRules, DocumentStyleSheet,
-    Origin, OriginSet, RulesMutateError, StylesheetInDocument,
+    AllowImportRules, CssRule, CssRuleRef, CssRuleType, CssRuleTypes, CssRules, CustomMediaMap,
+    DocumentStyleSheet, Origin, OriginSet, RulesMutateError, StylesheetInDocument,
 };
 use style_traits::{CssStringWriter, ParsingMode, ToCss};
 // For `SelectorList::to_css_string`
@@ -294,7 +294,7 @@ impl BaseDocument {
 
     /// Whether `node_id` currently owns a stylesheet
     pub fn node_has_stylesheet(&self, node_id: NodeId) -> bool {
-        self.nodes_to_stylesheet.contains_key(&node_id)
+        self.owned_stylesheet(node_id).is_some()
     }
 
     /// A counter which changes whenever the set of stylesheets (or the
@@ -319,12 +319,15 @@ impl BaseDocument {
     ///
     /// Returns `false` if the node owns no stylesheet.
     pub fn set_stylesheet_disabled(&mut self, node_id: NodeId, disabled: bool) -> bool {
-        let Some(sheet) = self.nodes_to_stylesheet.get(&node_id) else {
+        let Some(sheet) = self.owned_stylesheet(node_id) else {
             return false;
         };
         if sheet.0.set_disabled(disabled) {
-            self.stylist
-                .force_stylesheet_origins_dirty(OriginSet::all());
+            if self.applies_to_document(node_id) {
+                self.stylist
+                    .force_stylesheet_origins_dirty(OriginSet::all());
+            }
+            self.shadow_sheet_changed(node_id);
         }
         true
     }
@@ -396,7 +399,7 @@ impl BaseDocument {
 
     /// The number of rules in the rule list at `path` (`CSSRuleList.length`)
     pub fn stylesheet_rule_count(&self, node_id: NodeId, path: &[usize]) -> Option<usize> {
-        let sheet = self.nodes_to_stylesheet.get(&node_id)?;
+        let sheet = self.owned_stylesheet(node_id)?;
         let guard = self.guard.read();
         let list = Self::resolve_rule_list(sheet, &guard, path, |_| {})?;
         Some(match list {
@@ -407,7 +410,7 @@ impl BaseDocument {
 
     /// The CSSOM-visible attributes of the rule at `path`
     pub fn stylesheet_rule_info(&self, node_id: NodeId, path: &[usize]) -> Option<CssRuleInfo> {
-        let sheet = self.nodes_to_stylesheet.get(&node_id)?;
+        let sheet = self.owned_stylesheet(node_id)?;
         let guard = self.guard.read();
         let handle = Self::resolve_rule(sheet, &guard, path, |_| {})?;
         let mut css_text = CssStringWriter::new();
@@ -450,8 +453,7 @@ impl BaseDocument {
         index: usize,
     ) -> Result<usize, CssomError> {
         let sheet = self
-            .nodes_to_stylesheet
-            .get(&node_id)
+            .owned_stylesheet(node_id)
             .ok_or(CssomError::NotFound)?
             .clone();
         let loader = self.stylesheet_loader();
@@ -524,6 +526,7 @@ impl BaseDocument {
                 self.abort_signal.as_ref(),
             );
         }
+        drop(guard);
         let (change_kind, ancestors) = match &list {
             RuleList::Css(_) => (RuleChangeKind::Insertion, ancestors.as_slice()),
             // The keyframes rule itself changed; its ancestors exclude it
@@ -532,9 +535,7 @@ impl BaseDocument {
                 &ancestors[..ancestors.len().saturating_sub(1)],
             ),
         };
-        let ancestor_refs: Vec<CssRuleRef> = ancestors.iter().map(CssRuleRef::from).collect();
-        self.stylist
-            .rule_changed(&sheet, &new_rule, &guard, change_kind, &ancestor_refs);
+        self.notify_rule_changed(node_id, &sheet, &new_rule, change_kind, ancestors);
         Ok(index)
     }
 
@@ -548,8 +549,7 @@ impl BaseDocument {
         index: usize,
     ) -> Result<(), CssomError> {
         let sheet = self
-            .nodes_to_stylesheet
-            .get(&node_id)
+            .owned_stylesheet(node_id)
             .ok_or(CssomError::NotFound)?
             .clone();
         let lock = &self.guard;
@@ -583,10 +583,7 @@ impl BaseDocument {
             }
         };
 
-        let guard = lock.read();
-        let ancestor_refs: Vec<CssRuleRef> = ancestors.iter().map(CssRuleRef::from).collect();
-        self.stylist
-            .rule_changed(&sheet, &removed_rule, &guard, change_kind, &ancestor_refs);
+        self.notify_rule_changed(node_id, &sheet, &removed_rule, change_kind, ancestors);
         Ok(())
     }
 
@@ -597,7 +594,7 @@ impl BaseDocument {
         path: &[usize],
         guard: &SharedRwLockReadGuard,
     ) -> Option<DeclarationTarget> {
-        let sheet = self.nodes_to_stylesheet.get(&node_id)?;
+        let sheet = self.owned_stylesheet(node_id)?;
         let handle = Self::resolve_rule(sheet, guard, path, |_| {})?;
         declaration_target(&handle, guard)
     }
@@ -610,7 +607,7 @@ impl BaseDocument {
         node_id: NodeId,
         path: &[usize],
     ) -> Option<(DocumentStyleSheet, Vec<CssRule>, CssRule, DeclarationTarget)> {
-        let sheet = self.nodes_to_stylesheet.get(&node_id)?.clone();
+        let sheet = self.owned_stylesheet(node_id)?.clone();
         let guard = self.guard.read();
         let mut ancestors = Vec::with_capacity(path.len());
         let handle = Self::resolve_rule(&sheet, &guard, path, |rule| ancestors.push(rule.clone()))?;
@@ -785,10 +782,7 @@ impl BaseDocument {
             }
         };
 
-        let guard = lock.read();
-        let ancestor_refs: Vec<CssRuleRef> = ancestors.iter().map(CssRuleRef::from).collect();
-        self.stylist
-            .rule_changed(&sheet, &rule, &guard, change_kind, &ancestor_refs);
+        self.notify_rule_changed(node_id, &sheet, &rule, change_kind, &ancestors[..]);
         Ok(())
     }
 
@@ -839,10 +833,7 @@ impl BaseDocument {
             }
         };
 
-        let guard = lock.read();
-        let ancestor_refs: Vec<CssRuleRef> = ancestors.iter().map(CssRuleRef::from).collect();
-        self.stylist
-            .rule_changed(&sheet, &rule, &guard, change_kind, &ancestor_refs);
+        self.notify_rule_changed(node_id, &sheet, &rule, change_kind, &ancestors[..]);
         Ok(removed_value)
     }
 
@@ -856,8 +847,7 @@ impl BaseDocument {
         selectors: &str,
     ) -> Result<(), CssomError> {
         let sheet = self
-            .nodes_to_stylesheet
-            .get(&node_id)
+            .owned_stylesheet(node_id)
             .ok_or(CssomError::NotFound)?
             .clone();
         let lock = &self.guard;
@@ -910,15 +900,14 @@ impl BaseDocument {
             style_rule.write_with(&mut guard).selectors = new_selectors;
         }
 
-        let guard = lock.read();
         let rule = CssRule::Style(style_rule);
-        let ancestor_refs: Vec<CssRuleRef> = ancestors.iter().map(CssRuleRef::from).collect();
-        self.stylist.rule_changed(
+
+        self.notify_rule_changed(
+            node_id,
             &sheet,
             &rule,
-            &guard,
             RuleChangeKind::Generic,
-            &ancestor_refs,
+            &ancestors[..],
         );
         Ok(())
     }
@@ -949,14 +938,207 @@ impl BaseDocument {
             let mut guard = lock.write();
             *block.write_with(&mut guard) = new_block;
         }
-        let guard = lock.read();
-        let ancestor_refs: Vec<CssRuleRef> = ancestors.iter().map(CssRuleRef::from).collect();
         let change_kind = match rule_type {
             CssRuleType::PositionTry => RuleChangeKind::PositionTryDeclarations,
             _ => RuleChangeKind::StyleRuleDeclarations,
         };
-        self.stylist
-            .rule_changed(&sheet, &rule, &guard, change_kind, &ancestor_refs);
+        self.notify_rule_changed(node_id, &sheet, &rule, change_kind, &ancestors[..]);
         Ok(())
+    }
+}
+
+/// Stylesheets in shadow trees, and constructed stylesheets (`new CSSStyleSheet()`) with
+/// their adoption by the document and by shadow roots.
+///
+/// A constructed sheet is one Stylo stylesheet, owned (for the CSSOM methods above) by a
+/// node the host creates and never inserts. Adopting it registers that same sheet with
+/// the document's stylist or a shadow root's `AuthorStyles`, so a sheet shared by many
+/// shadow roots (one per component instance, as Lit does) is parsed once, and a change
+/// through the CSSOM reaches every adopter.
+impl BaseDocument {
+    /// The stylesheet `node_id` owns, wherever it applies: the document, a shadow tree,
+    /// or (for a constructed sheet's owner) wherever it is adopted.
+    pub(crate) fn owned_stylesheet(&self, node_id: NodeId) -> Option<&DocumentStyleSheet> {
+        if let Some(sheet) = self.nodes_to_stylesheet.get(&node_id) {
+            return Some(sheet);
+        }
+        if let Some(&root_id) = self.shadow_sheet_owners.get(&node_id) {
+            return self
+                .nodes
+                .get(root_id)
+                .and_then(|root| root.shadow_root_data())
+                .and_then(|data| data.sheets.get(&node_id));
+        }
+        self.constructed_sheets.get(&node_id)
+    }
+
+    /// Whether `node_id`'s sheet is registered with the document's stylist.
+    fn applies_to_document(&self, node_id: NodeId) -> bool {
+        self.nodes_to_stylesheet.contains_key(&node_id)
+            || self
+                .document_adopted
+                .iter()
+                .any(|(owner, _)| *owner == node_id)
+    }
+
+    /// Tell every stylist that uses `node_id`'s sheet that `rule` (inside `ancestors`)
+    /// changed: the document's incrementally, shadow roots' by rebuilding their cascade
+    /// data at the next style pass.
+    fn notify_rule_changed(
+        &mut self,
+        node_id: NodeId,
+        sheet: &DocumentStyleSheet,
+        rule: &CssRule,
+        change_kind: RuleChangeKind,
+        ancestors: &[CssRule],
+    ) {
+        if self.applies_to_document(node_id) {
+            let guard = self.guard.read();
+            let ancestor_refs: Vec<CssRuleRef> = ancestors.iter().map(CssRuleRef::from).collect();
+            self.stylist
+                .rule_changed(sheet, rule, &guard, change_kind, &ancestor_refs);
+        }
+        self.shadow_sheet_changed(node_id);
+    }
+
+    /// Mark the shadow roots that use `node_id`'s sheet (as a tree sheet or an adopted
+    /// one) for a cascade rebuild.
+    fn shadow_sheet_changed(&mut self, node_id: NodeId) {
+        let mut roots: Vec<NodeId> = self
+            .shadow_sheet_owners
+            .get(&node_id)
+            .copied()
+            .into_iter()
+            .collect();
+        if self.constructed_sheets.contains_key(&node_id) {
+            roots.extend(self.shadow_roots.iter().copied().filter(|&root_id| {
+                self.nodes[root_id]
+                    .shadow_root_data()
+                    .is_some_and(|data| data.adopted.iter().any(|(owner, _)| *owner == node_id))
+            }));
+        }
+        for root_id in roots {
+            if let Some(data) = self
+                .nodes
+                .get_mut(root_id)
+                .and_then(|n| n.shadow_root_data_mut())
+            {
+                data.author_styles.stylesheets.force_dirty();
+                self.dirty_shadow_roots.insert(root_id);
+            }
+        }
+    }
+
+    /// The owner nodes of a shadow root's own sheets (its `<style>` and `<link>`
+    /// elements), in tree order: `shadowRoot.styleSheets`.
+    pub fn shadow_stylesheet_owner_nodes(&self, root_id: NodeId) -> Vec<NodeId> {
+        self.nodes
+            .get(root_id)
+            .and_then(|root| root.shadow_root_data())
+            .map(|data| data.sheets.keys().copied().collect())
+            .unwrap_or_default()
+    }
+
+    /// Make `sheet` the constructed stylesheet owned by `owner` (a node the caller
+    /// created and never inserts), replacing the previous one (`replaceSync`). Every
+    /// document or shadow root that adopted the old sheet uses the new one.
+    pub fn set_constructed_stylesheet(&mut self, owner: NodeId, sheet: DocumentStyleSheet) {
+        self.constructed_sheets.insert(owner, sheet);
+        self.stylesheet_generation += 1;
+        if self.document_adopted.iter().any(|(o, _)| *o == owner) {
+            let owners: Vec<NodeId> = self.document_adopted.iter().map(|(o, _)| *o).collect();
+            self.set_adopted_stylesheets(None, &owners);
+        }
+        let adopting: Vec<(NodeId, Vec<NodeId>)> = self
+            .shadow_roots
+            .iter()
+            .filter_map(|&root_id| {
+                let data = self.nodes[root_id].shadow_root_data()?;
+                data.adopted
+                    .iter()
+                    .any(|(o, _)| *o == owner)
+                    .then(|| (root_id, data.adopted.iter().map(|(o, _)| *o).collect()))
+            })
+            .collect();
+        for (root_id, owners) in adopting {
+            self.set_adopted_stylesheets(Some(root_id), &owners);
+        }
+    }
+
+    /// Set the constructed sheets adopted by the document (`scope` `None`) or by the
+    /// shadow root `scope`, in cascade order, by owner node (see
+    /// [`BaseDocument::set_constructed_stylesheet`]). Owners without a constructed sheet
+    /// are skipped. Adopted sheets come after the scope's own sheets.
+    pub fn set_adopted_stylesheets(&mut self, scope: Option<NodeId>, owners: &[NodeId]) {
+        let adopted: Vec<(NodeId, DocumentStyleSheet)> = owners
+            .iter()
+            .filter_map(|&owner| Some((owner, self.constructed_sheets.get(&owner)?.clone())))
+            .collect();
+        let guard = self.guard.clone();
+        let guard = guard.read();
+        match scope {
+            None => {
+                for (_, old) in std::mem::take(&mut self.document_adopted) {
+                    self.stylist.remove_stylesheet(old, &guard);
+                }
+                for (_, sheet) in &adopted {
+                    self.stylist.append_stylesheet(sheet.clone(), &guard);
+                }
+                self.document_adopted = adopted;
+                self.stylesheet_generation += 1;
+            }
+            Some(root_id) => {
+                let Some(data) = self
+                    .nodes
+                    .get_mut(root_id)
+                    .and_then(|n| n.shadow_root_data_mut())
+                else {
+                    return;
+                };
+                // No device: see `add_shadow_stylesheet`.
+                let custom_media = &CustomMediaMap::default();
+                let set = &mut data.author_styles.stylesheets;
+                for (_, old) in std::mem::take(&mut data.adopted) {
+                    set.remove_stylesheet(None, custom_media, old, &guard);
+                }
+                for (_, sheet) in &adopted {
+                    set.append_stylesheet(sheet.clone(), &guard);
+                }
+                data.adopted = adopted;
+                self.dirty_shadow_roots.insert(root_id);
+            }
+        }
+    }
+
+    /// Forget `owner`'s constructed sheet in every adoption list (its node is gone).
+    pub(crate) fn unadopt_everywhere(&mut self, owner: NodeId) {
+        if self.document_adopted.iter().any(|(o, _)| *o == owner) {
+            let owners: Vec<NodeId> = self
+                .document_adopted
+                .iter()
+                .map(|(o, _)| *o)
+                .filter(|&o| o != owner)
+                .collect();
+            self.set_adopted_stylesheets(None, &owners);
+        }
+        let roots: Vec<NodeId> = self.shadow_roots.iter().copied().collect();
+        for root_id in roots {
+            let owners = self
+                .nodes
+                .get(root_id)
+                .and_then(|n| n.shadow_root_data())
+                .and_then(|data| {
+                    data.adopted.iter().any(|(o, _)| *o == owner).then(|| {
+                        data.adopted
+                            .iter()
+                            .map(|(o, _)| *o)
+                            .filter(|&o| o != owner)
+                            .collect::<Vec<_>>()
+                    })
+                });
+            if let Some(owners) = owners {
+                self.set_adopted_stylesheets(Some(root_id), &owners);
+            }
+        }
     }
 }

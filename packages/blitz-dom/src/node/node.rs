@@ -42,7 +42,7 @@ use taffy::{Cache, prelude::Layout};
 use thin_vec::ThinVec;
 
 use super::stylo_data::{ComputedStyleRef, StyloData};
-use super::{Attribute, DocumentData, ElementData, LayoutData};
+use super::{Attribute, DocumentData, ElementData, LayoutData, ShadowRootData};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DisplayOuter {
@@ -99,6 +99,12 @@ pub struct Node {
     pub parent: Option<NodeId>,
     // What are our children?
     pub children: ThinVec<NodeId>,
+    /// The `<slot>` this node is assigned to, when its parent is a shadow host and a slot
+    /// in the host's shadow tree takes it (see [`Node::flat_parent`]).
+    pub assigned_slot: Option<NodeId>,
+    /// Where this node was last found in its parent's `children`. A hint, checked before
+    /// use (see [`Node::child_index`]), so it is never wrong, only stale.
+    child_index_hint: AtomicUsize,
     /// Our parent in the layout hierachy: a separate list that includes anonymous collections of inline elements
     pub layout_parent: Cell<Option<NodeId>>,
     /// A separate child list that includes anonymous collections of inline elements
@@ -469,6 +475,8 @@ impl Node {
             id,
             parent: None,
             children: ThinVec::new(),
+            assigned_slot: None,
+            child_index_hint: AtomicUsize::new(0),
             layout_parent: Cell::new(None),
             oof_containing_block: Cell::new(None),
             layout_children: RefCell::new(None),
@@ -579,7 +587,7 @@ impl Node {
     }
 
     fn any_child_is_or_contains_block(&self) -> bool {
-        self.children
+        self.flat_children()
             .iter()
             .any(|&child_id| self.tree()[child_id].is_or_contains_block())
     }
@@ -612,7 +620,7 @@ impl Node {
             return false;
         }
         let white_space_collapse = self
-            .parent
+            .flat_parent()
             .and_then(|parent_id| self.with(parent_id).primary_styles())
             .map(|style| style.clone_white_space_collapse());
         match white_space_collapse {
@@ -624,6 +632,19 @@ impl Node {
             Some(WhiteSpaceCollapse::PreserveBreaks) => !data.content.contains('\n'),
             Some(WhiteSpaceCollapse::Collapse) | None => true,
         }
+    }
+
+    /// Whether `element.focus()` or a click can focus this node: everything Tab reaches
+    /// ([`Self::is_focussable`]), and elements with a negative `tabindex`, which are
+    /// focusable but left out of sequential navigation.
+    pub fn is_focussable_by_script(&self) -> bool {
+        self.is_focussable()
+            || self.element_data().is_some_and(|element| {
+                !element.has_attr(local_name!("disabled"))
+                    && element
+                        .attr_parsed::<i32>(local_name!("tabindex"))
+                        .is_some()
+            })
     }
 
     pub fn is_focussable(&self) -> bool {
@@ -667,18 +688,26 @@ impl Node {
     /// Marks all ancestors of this node as having dirty descendants.
     /// This propagates the dirty flag up the tree so that the style traversal
     /// knows to visit the subtree containing this node.
+    ///
+    /// The walk follows the flat tree ([`Node::flat_parent`]), which is the tree the
+    /// style traversal visits: from a shadow tree up through its host, and from a
+    /// slotted node through its slot.
     pub fn mark_ancestors_dirty(&self) {
-        let mut current_id = self.parent;
+        let mut current_id = self.flat_parent();
         while let Some(parent_id) = current_id {
             let parent = &self.tree()[parent_id];
             // If this ancestor already has dirty_descendants set, we can stop
-            // because all further ancestors must also have it set
+            // because all further ancestors must also have it set. Unless it has no
+            // style: the traversal never visits an element inside a `display: none`
+            // subtree, so a flag set there by an earlier change is never cleared and
+            // says nothing about the ancestors (a `:has()` on one of them would miss
+            // every change after the first).
             if let Some(flag) = parent.dirty_descendants_flag() {
-                if flag.swap(true, Ordering::Relaxed) {
+                if flag.swap(true, Ordering::Relaxed) && parent.primary_styles().is_some() {
                     break;
                 }
             }
-            current_id = parent.parent;
+            current_id = parent.flat_parent();
         }
     }
 
@@ -707,7 +736,8 @@ impl Node {
                 return;
             }
         }
-        let mut current_id = self.parent;
+        // Damage is propagated over the flat tree, like styles (see `mark_ancestors_dirty`).
+        let mut current_id = self.flat_parent();
         while let Some(parent_id) = current_id {
             let parent = &self.tree()[parent_id];
             // If this ancestor already has damaged_descendants set, we can stop
@@ -717,7 +747,7 @@ impl Node {
                     break;
                 }
             }
-            current_id = parent.parent;
+            current_id = parent.flat_parent();
         }
     }
 
@@ -926,6 +956,7 @@ pub enum NodeKind {
     AnonymousBlock,
     Text,
     Comment,
+    ShadowRoot,
 }
 
 /// The different kinds of nodes in the DOM.
@@ -948,6 +979,9 @@ pub enum NodeData {
         /// The textual content of the comment
         contents: String,
     },
+
+    /// A shadow root: the root of a shadow tree attached to an element (its host).
+    ShadowRoot(Box<ShadowRootData>),
     // /// A `DOCTYPE` with name, public id, and system id. See
     // /// [document type declaration on wikipedia][https://en.wikipedia.org/wiki/Document_type_declaration]
     // Doctype { name: String, public_id: String, system_id: String },
@@ -1000,6 +1034,7 @@ impl NodeData {
             NodeData::AnonymousBlock(_) => NodeKind::AnonymousBlock,
             NodeData::Text(_) => NodeKind::Text,
             NodeData::Comment { .. } => NodeKind::Comment,
+            NodeData::ShadowRoot(_) => NodeKind::ShadowRoot,
         }
     }
 }
@@ -1078,6 +1113,84 @@ impl Node {
         OpaqueNode(self.id.as_u64() as usize)
     }
 
+    /// The data of this node, if it is a shadow root.
+    pub fn shadow_root_data(&self) -> Option<&ShadowRootData> {
+        match &self.data {
+            NodeData::ShadowRoot(data) => Some(data),
+            _ => None,
+        }
+    }
+
+    /// Mutable access to the data of this node, if it is a shadow root.
+    pub fn shadow_root_data_mut(&mut self) -> Option<&mut ShadowRootData> {
+        match &mut self.data {
+            NodeData::ShadowRoot(data) => Some(data),
+            _ => None,
+        }
+    }
+
+    /// Whether this node is a shadow root.
+    pub fn is_shadow_root(&self) -> bool {
+        matches!(self.data, NodeData::ShadowRoot(_))
+    }
+
+    /// The shadow root attached to this element, if it is a shadow host.
+    pub fn shadow_root(&self) -> Option<NodeId> {
+        self.element_data()?.shadow_root
+    }
+
+    /// The root of the tree this node is in, if that root is a shadow root: the
+    /// "containing shadow root". `None` for nodes in the document tree and in
+    /// disconnected trees.
+    pub fn containing_shadow_root(&self) -> Option<NodeId> {
+        let mut node = self;
+        while let Some(parent_id) = node.parent {
+            node = self.with(parent_id);
+        }
+        node.is_shadow_root().then_some(node.id)
+    }
+
+    /// This node's children in the flat tree, which is what is styled, laid out and
+    /// painted: a shadow host's are its shadow root's children, a `<slot>`'s are the nodes
+    /// assigned to it (or its own children when none are), and anyone else's are its
+    /// own children.
+    ///
+    /// Slot assignment is kept current by the mutator, so this is a plain slice lookup.
+    #[inline]
+    pub fn flat_children(&self) -> &[NodeId] {
+        if let Some(element) = self.element_data() {
+            if let Some(root_id) = element.shadow_root {
+                return &self.with(root_id).children;
+            }
+            if !element.assigned_nodes.is_empty() {
+                return &element.assigned_nodes;
+            }
+        }
+        &self.children
+    }
+
+    /// This node's parent in the flat tree: the slot it is assigned to, the host for a
+    /// shadow root's children (and for the shadow root itself), or else its parent.
+    /// `None` for a host's children that no slot takes, which aren't rendered.
+    #[inline]
+    pub fn flat_parent(&self) -> Option<NodeId> {
+        if let Some(slot_id) = self.assigned_slot {
+            return Some(slot_id);
+        }
+        if let NodeData::ShadowRoot(data) = &self.data {
+            return Some(data.host);
+        }
+        let parent = self.with(self.parent?);
+        match &parent.data {
+            NodeData::ShadowRoot(data) => Some(data.host),
+            // Anonymous boxes and pseudo-elements of a host hang off the host directly.
+            NodeData::Element(element) if element.shadow_root.is_some() && !self.is_anonymous() => {
+                None
+            }
+            _ => Some(parent.id),
+        }
+    }
+
     pub fn print_tree(&self, level: usize) {
         println!(
             "{} {} {:?} {} {:?}",
@@ -1094,38 +1207,65 @@ impl Node {
         }
     }
 
-    // Get the index of the current node in the parents child list
+    /// The index of `child_id` in this node's child list, through the child's own index
+    /// hint when it is one of our children (see [`Node::child_index`]).
     pub fn index_of_child(&self, child_id: NodeId) -> Option<usize> {
-        self.children.iter().position(|id| *id == child_id)
+        match self.tree().get(child_id) {
+            Some(child) if child.parent == Some(self.id) => child.child_index(),
+            _ => self.children.iter().position(|id| *id == child_id),
+        }
     }
 
-    // Get the index of the current node in the parents child list
+    /// The index of this node in its parent's child list.
+    ///
+    /// Usually O(1): the last index found is kept as a hint and checked against the
+    /// parent's `children` (ids in a child list are unique, so a match is proof). The
+    /// hint goes stale when siblings before this node are inserted or removed, which
+    /// costs one scan to refresh; a shift by one (the common single insertion or
+    /// removal) is caught without a scan. Sibling walks through [`Node::forward`] and
+    /// [`Node::backward`] prime the hint of the node they reach, so walking a wide
+    /// parent's children is linear, not quadratic. Nothing that edits `children` has to
+    /// maintain the hint.
     pub fn child_index(&self) -> Option<usize> {
-        self.tree()[self.parent?]
-            .children
-            .iter()
-            .position(|id| *id == self.id)
+        let children = &self.tree()[self.parent?].children;
+        let hint = self.child_index_hint.load(Ordering::Relaxed);
+        let is_me = |idx: usize| children.get(idx) == Some(&self.id);
+        if is_me(hint) {
+            return Some(hint);
+        }
+        let idx = if is_me(hint + 1) {
+            hint + 1
+        } else if hint > 0 && is_me(hint - 1) {
+            hint - 1
+        } else {
+            children.iter().position(|id| *id == self.id)?
+        };
+        self.child_index_hint.store(idx, Ordering::Relaxed);
+        Some(idx)
     }
 
-    // Get the nth node in the parents child list
+    /// The sibling `n` places after this node, if any (`forward(0)` is this node).
     pub fn forward(&self, n: usize) -> Option<&Node> {
         let child_idx = self.child_index().unwrap_or(0);
-        self.tree()[self.parent?]
-            .children
-            .get(child_idx + n)
-            .map(|id| self.with(*id))
+        self.sibling_at(child_idx + n)
     }
 
+    /// The sibling `n` places before this node, if any.
     pub fn backward(&self, n: usize) -> Option<&Node> {
         let child_idx = self.child_index().unwrap_or(0);
         if child_idx < n {
             return None;
         }
+        self.sibling_at(child_idx - n)
+    }
 
-        self.tree()[self.parent?]
-            .children
-            .get(child_idx - n)
-            .map(|id| self.with(*id))
+    /// The node at `idx` in the parent's child list, with its index hint primed so that
+    /// its own sibling lookups need no scan.
+    fn sibling_at(&self, idx: usize) -> Option<&Node> {
+        let id = *self.tree()[self.parent?].children.get(idx)?;
+        let node = self.with(id);
+        node.child_index_hint.store(idx, Ordering::Relaxed);
+        Some(node)
     }
 
     pub fn is_element(&self) -> bool {
@@ -1206,6 +1346,7 @@ impl Node {
                 )
             }
             NodeData::Comment { .. } => write!(s, "COMMENT"),
+            NodeData::ShadowRoot(_) => write!(s, "SHADOW ROOT"),
             NodeData::AnonymousBlock(_) => write!(s, "AnonymousBlock"),
             NodeData::Element(data) => {
                 let name = &data.name;
@@ -2267,6 +2408,54 @@ mod test {
     use style_dom::ElementState;
 
     use crate::{Attribute, BaseDocument, DocumentConfig, ElementData, NodeData, qual_name};
+
+    #[test]
+    fn child_index_survives_insertions_and_removals() {
+        let mut doc = BaseDocument::new(DocumentConfig::default());
+        let element = |doc: &mut BaseDocument, name| {
+            doc.create_node(NodeData::Element(Box::new(ElementData::new(name, vec![]))))
+        };
+        let parent = element(&mut doc, qual_name!("div"));
+        let ids: Vec<_> = (0..5)
+            .map(|_| element(&mut doc, qual_name!("span")))
+            .collect();
+        doc.mutate().append_children(parent, &ids);
+        let index = |doc: &BaseDocument, id| doc.get_node(id).unwrap().child_index();
+        for (i, id) in ids.iter().enumerate() {
+            assert_eq!(index(&doc, *id), Some(i));
+        }
+
+        // A sibling walk primes the hint of each node it reaches.
+        let mut node = doc.get_node(ids[0]).unwrap();
+        for (i, id) in ids.iter().enumerate().skip(1) {
+            node = node.forward(1).unwrap();
+            assert_eq!(node.id, *id);
+            assert_eq!(node.child_index(), Some(i));
+        }
+        assert!(node.forward(1).is_none());
+        assert_eq!(node.backward(2).map(|n| n.id), Some(ids[2]));
+
+        // Inserting at the front leaves every hint stale by one.
+        let first = element(&mut doc, qual_name!("span"));
+        doc.mutate().insert_nodes_before(ids[0], &[first]);
+        assert_eq!(index(&doc, first), Some(0));
+        for (i, id) in ids.iter().enumerate() {
+            assert_eq!(index(&doc, *id), Some(i + 1));
+        }
+
+        // Removing several leaves them stale by more than one.
+        let mut mutator = doc.mutate();
+        mutator.remove_node(first);
+        mutator.remove_node(ids[0]);
+        mutator.remove_node(ids[1]);
+        drop(mutator);
+        assert_eq!(index(&doc, ids[2]), Some(0));
+        assert_eq!(index(&doc, ids[4]), Some(2));
+        assert_eq!(index(&doc, ids[0]), None, "a removed node has no parent");
+        let parent = doc.get_node(parent).unwrap();
+        assert_eq!(parent.index_of_child(ids[3]), Some(1));
+        assert_eq!(parent.index_of_child(ids[0]), None);
+    }
 
     #[test]
     fn create_node_with_disabled_attr() {

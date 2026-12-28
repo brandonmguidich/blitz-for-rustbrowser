@@ -350,6 +350,9 @@ pub struct BaseDocument {
     /// decide whether to dispatch a `change` event on Enter or blur.
     pub(crate) focused_input_committed_value: Option<String>,
     pub(crate) ime_composition: Option<ImeComposition>,
+    /// The shadow hosts that match `:focus` because the focussed node is inside their
+    /// shadow trees, innermost first.
+    pub(crate) focus_hosts: Vec<NodeId>,
     /// The node which is currently active (if any)
     pub(crate) active_node_id: Option<NodeId>,
     /// The node which recieved a mousedown event (if any)
@@ -428,15 +431,53 @@ pub struct BaseDocument {
     /// Tracks in-flight image requests. When an image is being fetched, additional
     /// requests for the same URL are queued here instead of starting new fetches.
     pub(crate) pending_images: HashMap<String, PendingImage>,
+    /// The `<img>` elements whose pixels are kept at their displayed size (`image_fit.rs`).
+    pub(crate) fitted_images: Vec<NodeId>,
+    /// Bytes of image pixels that arrived since the last fit (see
+    /// [`BaseDocument::unfitted_image_bytes`]).
+    pub(crate) unfitted_image_bytes: usize,
+    /// The `<img loading="lazy">` elements waiting to come near the viewport
+    /// (`lazy_images.rs`).
+    pub(crate) lazy_images: Vec<NodeId>,
+    /// How far from the viewport, in CSS pixels, a lazy image starts loading.
+    pub(crate) lazy_image_margin: f32,
 
     /// Nodes whose `background-image`/`mask-image` layers need flushing to
     /// dedicated storage on the node because their style changed (populated by
     /// the style traversal and by pseudo-element box construction).
     pub(crate) pending_style_image_nodes: Vec<NodeId>,
 
+    /// Every shadow root node in the slab (attached or not).
+    pub(crate) shadow_roots: HashSet<NodeId>,
+    /// Shadow roots whose slot assignment or stylesheets must be flushed.
+    pub(crate) dirty_shadow_roots: HashSet<NodeId>,
+    /// Slots whose assigned nodes changed, for `slotchange` (see
+    /// [`BaseDocument::take_slotchange_slots`]).
+    pub(crate) pending_slotchange: Vec<NodeId>,
+    /// Manual slot assignment (`HTMLSlotElement.assign()`): each slot's manually assigned
+    /// nodes, in the order they were given. It takes effect in shadow roots whose slot
+    /// assignment is manual.
+    pub(crate) manual_slot_nodes: HashMap<NodeId, Vec<NodeId>>,
+    /// The reverse of `manual_slot_nodes`: the slot each slottable was last given to.
+    pub(crate) manual_slot_of: HashMap<NodeId, NodeId>,
+    /// The shadow root each shadow-tree `<style>`/`<link>` node's sheet was added to.
+    pub(crate) shadow_sheet_owners: HashMap<NodeId, NodeId>,
+    /// Constructed stylesheets (`new CSSStyleSheet()`), by the (never inserted) node the
+    /// host made to own each. They apply only where adopted.
+    pub(crate) constructed_sheets: HashMap<NodeId, DocumentStyleSheet>,
+    /// The constructed sheets the document adopted, in order, as registered with the
+    /// stylist. They come after the document's own sheets in the cascade.
+    pub(crate) document_adopted: Vec<(NodeId, DocumentStyleSheet)>,
+
     // Tracks in-flight "critical" resources (e.g. stylesheets linked from the `<head>`),
     // keyed by request id
     pub(crate) pending_critical_resources: HashSet<usize>,
+    /// Whether stylesheets linked from the `<head>` from now on block rendering (see
+    /// [`BaseDocument::set_stylesheets_block_rendering`]).
+    pub(crate) stylesheets_block_rendering: bool,
+    /// Changes recorded for the host's `MutationObserver`s, while it asks for them
+    /// (see [`crate::MutationRecord`]).
+    pub(crate) mutation_records: Option<Vec<crate::MutationRecord>>,
 
     // Service providers
     /// Network provider. Can be used to fetch assets.
@@ -596,6 +637,7 @@ impl BaseDocument {
             focus_node_id: None,
             focused_input_committed_value: None,
             ime_composition: None,
+            focus_hosts: Vec::new(),
             active_node_id: None,
             mousedown_node_id: None,
             has_active_animations: false,
@@ -613,8 +655,22 @@ impl BaseDocument {
             deferred_construction_nodes: Vec::new(),
             image_cache: HashMap::new(),
             pending_images: HashMap::new(),
+            fitted_images: Vec::new(),
+            unfitted_image_bytes: 0,
+            lazy_images: Vec::new(),
+            lazy_image_margin: crate::lazy_images::DEFAULT_LAZY_IMAGE_MARGIN,
             pending_style_image_nodes: Vec::new(),
+            shadow_roots: HashSet::new(),
+            dirty_shadow_roots: HashSet::new(),
+            pending_slotchange: Vec::new(),
+            manual_slot_nodes: HashMap::new(),
+            manual_slot_of: HashMap::new(),
+            shadow_sheet_owners: HashMap::new(),
+            constructed_sheets: HashMap::new(),
+            document_adopted: Vec::new(),
             pending_critical_resources: HashSet::new(),
+            stylesheets_block_rendering: true,
+            mutation_records: None,
             controls_to_form: HashMap::new(),
             net_provider,
             navigation_provider,
@@ -828,13 +884,35 @@ impl BaseDocument {
         }
     }
 
-    /// Whether `node_id` is an in-document element whose current image source
-    /// resolves to `request_url`.
+    /// The source an image element loads now: for an `<img>` the candidate of `srcset`
+    /// that fits the viewport, or else `src` (which pages set to their largest file: see
+    /// `srcset.rs`); for an SVG image its href.
+    pub(crate) fn image_source<'a>(&self, element: &'a ElementData) -> Option<&'a str> {
+        let chosen = element
+            .attr(local_name!("srcset"))
+            .filter(|_| element.is_html_img())
+            .and_then(|srcset| {
+                let scale = self.viewport.scale();
+                let viewport_width = self.viewport.window_size.0 as f32 / scale;
+                crate::srcset::select_source(
+                    srcset,
+                    element.attr(local_name!("sizes")),
+                    viewport_width,
+                    scale,
+                )
+            });
+        chosen.or_else(|| element.image_source_attr())
+    }
+
+    /// Whether `node_id` is an element whose current image source resolves to
+    /// `request_url`. It is in the document, or an `<img>`, which loads while detached too.
     fn node_matches_image_url(&self, node_id: NodeId, request_url: &str) -> bool {
         self.get_node(node_id)
-            .filter(|node| node.flags.is_in_document())
-            .and_then(|node| node.element_data())
-            .and_then(|el| el.image_source_attr())
+            .and_then(|node| {
+                let element = node.element_data()?;
+                (node.flags.is_in_document() || element.is_html_img()).then_some(element)
+            })
+            .and_then(|el| self.image_source(el))
             .filter(|src| !src.is_empty())
             .and_then(|src| self.resolve_url(src))
             .is_some_and(|resolved| resolved.as_str() == request_url)
@@ -891,9 +969,17 @@ impl BaseDocument {
         self.queue_ua_event(self.root_node().id, data, timestamp);
     }
 
+    /// Where keyboard events go: the focussed element, or the root element while nothing
+    /// is focussed.
     pub fn get_focussed_node_id(&self) -> Option<NodeId> {
         self.focus_node_id
             .or(self.try_root_element().map(|el| el.id))
+    }
+
+    /// The element that holds the focus, or `None` while nothing does (where
+    /// [`Self::get_focussed_node_id`] names the root element).
+    pub fn focussed_element(&self) -> Option<NodeId> {
+        self.focus_node_id
     }
 
     pub fn mutate<'doc>(&'doc mut self) -> DocumentMutator<'doc> {
@@ -996,6 +1082,35 @@ impl BaseDocument {
 
     pub(crate) fn on_event_queue_drained(&mut self) {
         self.pending_selectionchange.clear();
+    }
+
+    /// Give back the memory that nodes reserved beyond what they hold: the spare capacity
+    /// of text content and of child lists. A parser appends text in pieces, and each
+    /// append can double the string's allocation, so a freshly parsed document holds
+    /// noticeably more text memory than text. Call it once a document's first parse ends;
+    /// it visits every node, so it is not for hot paths.
+    pub fn release_spare_capacity(&mut self) {
+        for (_, node) in self.nodes.iter_mut() {
+            node.children.shrink_to_fit();
+            if let Some(text) = node.text_data_mut() {
+                text.content.shrink_to_fit();
+            }
+        }
+    }
+
+    /// Drop the queued `blur`, `focusout`, `focus` and `focusin` events. For hosts whose
+    /// script `focus()` and `blur()` fire these themselves before returning, as the HTML
+    /// standard has it: the copies queued by the focus change would fire a second time.
+    pub fn discard_pending_focus_events(&mut self) {
+        self.pending_events.retain(|event| {
+            !matches!(
+                event.data,
+                DomEventData::Blur(_)
+                    | DomEventData::FocusOut(_)
+                    | DomEventData::Focus(_)
+                    | DomEventData::FocusIn(_)
+            )
+        });
     }
 
     /// Whether there are queued events waiting to be dispatched
@@ -1401,6 +1516,7 @@ impl BaseDocument {
                     self.nodes[id].remove_focus_within();
                 }
             }
+            self.clear_hosts_focus_state();
             self.focus_node_id = None;
             self.focused_input_committed_value = None;
         }
@@ -1457,6 +1573,28 @@ impl BaseDocument {
 
             for &child in &node.children {
                 self.drop_node_ignoring_parent_with(child, on_drop);
+            }
+            if let Some(root_id) = node.shadow_root() {
+                self.drop_node_ignoring_parent_with(root_id, on_drop);
+            }
+            if node.is_shadow_root() {
+                self.shadow_roots.remove(&node_id);
+                self.dirty_shadow_roots.remove(&node_id);
+            }
+            if !self.manual_slot_of.is_empty() {
+                // Node ids are reused: a later node must not inherit this one's slot,
+                // nor a later slot this one's nodes.
+                if let Some(slot_id) = self.manual_slot_of.remove(&node_id) {
+                    if let Some(nodes) = self.manual_slot_nodes.get_mut(&slot_id) {
+                        nodes.retain(|id| *id != node_id);
+                    }
+                }
+                for assigned_id in self.manual_slot_nodes.remove(&node_id).unwrap_or_default() {
+                    self.manual_slot_of.remove(&assigned_id);
+                }
+            }
+            if self.constructed_sheets.remove(&node_id).is_some() {
+                self.unadopt_everywhere(node_id);
             }
 
             // Anonymous blocks live only in the slab, so deallocate the ones this
@@ -1533,8 +1671,41 @@ impl BaseDocument {
             self.nodes[child_id].parent = Some(new_node_id);
         }
         self.nodes[new_node_id].children = new_children;
+        self.clone_shadow_root(node_id, new_node_id);
 
         new_node_id
+    }
+
+    /// The shadow-root step of the DOM standard's "clone a node": if `host_id` hosts a
+    /// shadow root that is `clonable`, give `clone_id` (a clone of `host_id`) a copy of
+    /// it, children included. Returns the new shadow root.
+    pub fn clone_shadow_root(&mut self, host_id: NodeId, clone_id: NodeId) -> Option<NodeId> {
+        let root_id = self.nodes[host_id].shadow_root()?;
+        let root = &self.nodes[root_id];
+        let data = root.shadow_root_data()?;
+        if !data.init.clonable {
+            return None;
+        }
+        let mut data = data.clone();
+        data.host = clone_id;
+        let children = root.children.clone();
+
+        let new_root_id = self.create_node(NodeData::ShadowRoot(Box::new(data)));
+        self.shadow_roots.insert(new_root_id);
+        let new_children: ThinVec<NodeId> = children
+            .into_iter()
+            .map(|child_id| self.deep_clone_node(child_id))
+            .collect();
+        for &child_id in &new_children {
+            self.nodes[child_id].parent = Some(new_root_id);
+        }
+        self.nodes[new_root_id].children = new_children;
+        self.nodes[clone_id]
+            .element_data_mut()
+            .expect("a clone of a shadow host is an element")
+            .shadow_root = Some(new_root_id);
+        self.mark_slots_dirty(new_root_id);
+        Some(new_root_id)
     }
 
     pub(crate) fn remove_and_drop_pe(&mut self, node_id: NodeId) -> Option<Node> {
@@ -1687,11 +1858,25 @@ impl BaseDocument {
         }) {
             self.set_stylesheet_media(&stylesheet, &media.value);
         }
-        let old = self.nodes_to_stylesheet.insert(node_id, stylesheet.clone());
-        self.stylesheet_generation += 1;
+        let in_shadow_tree = self.tree_shadow_root(node_id).is_some();
+        if in_shadow_tree {
+            // The node may have moved in from the document (or have been processed while
+            // detached, which adds to the document): its sheet no longer applies there.
+            if let Some(old) = self.nodes_to_stylesheet.remove(&node_id) {
+                self.stylesheet_generation += 1;
+                self.stylist.remove_stylesheet(old, &self.guard.read());
+                self.stylist
+                    .force_stylesheet_origins_dirty(style::stylesheets::OriginSet::all());
+            }
+        } else {
+            // ... or moved out of a shadow tree.
+            self.remove_shadow_stylesheet(node_id);
+            let old = self.nodes_to_stylesheet.insert(node_id, stylesheet.clone());
+            self.stylesheet_generation += 1;
 
-        if let Some(old) = old {
-            self.stylist.remove_stylesheet(old, &self.guard.read())
+            if let Some(old) = old {
+                self.stylist.remove_stylesheet(old, &self.guard.read())
+            }
         }
 
         // Fetch @font-face fonts
@@ -1710,6 +1895,12 @@ impl BaseDocument {
         let element = &mut self.nodes[node_id].element_data_mut().unwrap();
         element.special_data = SpecialElementData::Stylesheet(stylesheet.clone());
 
+        // A sheet inside a shadow tree applies to that tree only.
+        if let Some(root_id) = self.tree_shadow_root(node_id) {
+            self.add_shadow_stylesheet(root_id, node_id, stylesheet);
+            return;
+        }
+
         // TODO: Nodes could potentially get reused so ordering by node_id might be wrong.
         let insertion_point = self
             .nodes_to_stylesheet
@@ -1717,6 +1908,9 @@ impl BaseDocument {
             .next()
             .map(|(_, sheet)| sheet);
 
+        // Adopted sheets come after all of the document's own.
+        let insertion_point =
+            insertion_point.or_else(|| self.document_adopted.first().map(|(_, sheet)| sheet));
         if let Some(insertion_point) = insertion_point {
             self.stylist.insert_stylesheet_before(
                 stylesheet,
@@ -1747,6 +1941,17 @@ impl BaseDocument {
             DocumentEvent::ResourceLoad(resource) => self.load_resource(resource),
             DocumentEvent::NavigateIframe { node_id, url } => self.navigate_iframe(node_id, url),
         }
+    }
+
+    /// Set whether `<link rel=stylesheet>`s in the `<head>` that start loading from now on
+    /// block rendering until they arrive (on by default).
+    ///
+    /// Only stylesheets the parser inserts are render-blocking (HTML's "implicitly
+    /// potentially render-blocking"); one a script adds, or one inserted with `innerHTML`,
+    /// is not. A host that runs scripts turns this on while its parser runs and off
+    /// otherwise, so a stylesheet a script adds late doesn't blank the page while it loads.
+    pub fn set_stylesheets_block_rendering(&mut self, block: bool) {
+        self.stylesheets_block_rendering = block;
     }
 
     /// Whether the Document has pending requests for "critical" resources (that should block rendering)
@@ -1788,9 +1993,15 @@ impl BaseDocument {
                 self.stylist
                     .force_stylesheet_origins_dirty(style::stylesheets::OriginSet::all());
             }
-            Resource::Image(_kind, width, height, image_data) => {
-                // Create the ImageData and cache it
-                let image = ImageData::Raster(RasterImageData::new(width, height, image_data));
+            Resource::Image(_kind, width, height, image_data, encoded) => {
+                // Create the ImageData and cache it. The file is kept only for images
+                // that may later be stored at their displayed size.
+                let image =
+                    ImageData::Raster(if crate::image_fit::is_worth_fitting(width, height) {
+                        RasterImageData::with_encoded(width, height, image_data, encoded)
+                    } else {
+                        RasterImageData::new(width, height, image_data)
+                    });
                 self.apply_loaded_image(&res.request_url, res.request_id, image);
             }
             #[cfg(feature = "svg")]
@@ -1899,6 +2110,7 @@ impl BaseDocument {
                     if is_html_img {
                         self.queue_ua_event(node_id, DomEventData::Load, timestamp);
                     }
+                    self.track_image_fit(node_id);
                 }
                 ImageType::Background(idx) | ImageType::Mask(idx) => {
                     let Some(node) = self.get_node_mut(node_id) else {
@@ -2004,7 +2216,9 @@ impl BaseDocument {
 
                         let value = if attr.name.local == local_name!("id") {
                             AttrValue::Atom(Atom::from(&*attr.value))
-                        } else if attr.name.local == local_name!("class") {
+                        } else if attr.name.local == local_name!("class")
+                            || attr.name.local == local_name!("part")
+                        {
                             let classes = attr
                                 .value
                                 .split_ascii_whitespace()
@@ -2185,27 +2399,196 @@ impl BaseDocument {
         }
     }
 
+    /// Move focus to the next node in sequential focus navigation order (Tab), wrapping
+    /// around at the end.
     pub fn focus_next_node(&mut self) -> Option<NodeId> {
         self.focus_next_node_at(self.frame_time())
     }
 
     pub(crate) fn focus_next_node_at(&mut self, timestamp: Timestamp) -> Option<NodeId> {
-        let focussed_node_id = self.get_focussed_node_id()?;
-        let id = self.next_node(&self.nodes[focussed_node_id], |node| node.is_focussable())?;
-        self.set_focus_to_at(id, timestamp);
-        Some(id)
+        self.focus_in_tab_order(false, timestamp)
     }
 
-    /// Move focus to the previous focussable node in the document
+    /// Move focus to the previous node in sequential focus navigation order (Shift+Tab),
+    /// wrapping around at the start.
     pub fn focus_prev_node(&mut self) -> Option<NodeId> {
         self.focus_prev_node_at(self.frame_time())
     }
 
     pub(crate) fn focus_prev_node_at(&mut self, timestamp: Timestamp) -> Option<NodeId> {
-        let focussed_node_id = self.get_focussed_node_id()?;
-        let id = self.prev_node(&self.nodes[focussed_node_id], |node| node.is_focussable())?;
+        self.focus_in_tab_order(true, timestamp)
+    }
+
+    fn focus_in_tab_order(&mut self, backwards: bool, timestamp: Timestamp) -> Option<NodeId> {
+        let order = self.sequential_focus_order();
+        let current = self
+            .focus_node_id
+            .and_then(|id| order.iter().position(|other| *other == id));
+        let index = match (current, backwards) {
+            (Some(index), false) => (index + 1) % order.len(),
+            (Some(index), true) => (index + order.len() - 1) % order.len(),
+            // Nothing focussed, or something Tab doesn't reach: start from an end.
+            (None, false) => 0,
+            (None, true) => order.len().checked_sub(1)?,
+        };
+        let id = *order.get(index)?;
         self.set_focus_to_at(id, timestamp);
         Some(id)
+    }
+
+    /// The elements Tab stops at, in order
+    /// (<https://html.spec.whatwg.org/#sequential-focus-navigation-order>).
+    ///
+    /// The document, each shadow tree and each slot with assigned nodes is a scope of its
+    /// own. Within a scope, elements with a positive `tabindex` come first, lowest value
+    /// first, then the rest in tree order; a shadow host or slot stands where its own
+    /// `tabindex` puts it and is followed by everything in its scope. A host with a
+    /// negative `tabindex` takes its shadow tree out of the order, and a host that
+    /// delegates focus isn't a stop itself.
+    pub fn sequential_focus_order(&self) -> Vec<NodeId> {
+        let mut order = Vec::new();
+        let root = self.root_node();
+        self.focus_scope_order(&root.children, &mut order);
+        order
+    }
+
+    /// Append the tab order of the scope made of `roots` and their descendants.
+    fn focus_scope_order(&self, roots: &[NodeId], order: &mut Vec<NodeId>) {
+        /// What stands at one place in a scope's order.
+        enum Stop {
+            /// A focusable element.
+            Element(NodeId),
+            /// A shadow host: itself (when it is a stop) and then its shadow tree.
+            Host(NodeId),
+            /// A slot: the nodes assigned to it.
+            Slot(NodeId),
+        }
+        let mut stops: Vec<(i32, Stop)> = Vec::new();
+        let mut stack: Vec<NodeId> = roots.iter().rev().copied().collect();
+        while let Some(id) = stack.pop() {
+            let node = &self.nodes[id];
+            let Some(element) = node.element_data() else {
+                stack.extend(node.children.iter().rev().copied());
+                continue;
+            };
+            let tabindex = element
+                .attr_parsed::<i32>(local_name!("tabindex"))
+                .unwrap_or(0);
+            if node.shadow_root().is_some() {
+                // Its light children are reached through the slots they are assigned to.
+                if tabindex >= 0 {
+                    stops.push((tabindex, Stop::Host(id)));
+                }
+                continue;
+            }
+            if !element.assigned_nodes.is_empty() {
+                stops.push((0, Stop::Slot(id)));
+                continue;
+            }
+            if node.is_focussable() {
+                stops.push((tabindex, Stop::Element(id)));
+            }
+            stack.extend(node.children.iter().rev().copied());
+        }
+        // Positive values first, in ascending order; the sort is stable, so equal values
+        // keep tree order.
+        stops.sort_by_key(|(tabindex, _)| if *tabindex > 0 { *tabindex } else { i32::MAX });
+        for (_, stop) in stops {
+            match stop {
+                Stop::Element(id) => order.push(id),
+                Stop::Host(id) => {
+                    if self.nodes[id].is_focussable() && !self.delegates_focus(id) {
+                        order.push(id);
+                    }
+                    if let Some(root_id) = self.nodes[id].shadow_root() {
+                        self.focus_scope_order(&self.nodes[root_id].children, order);
+                    }
+                }
+                Stop::Slot(id) => {
+                    if let Some(element) = self.nodes[id].element_data() {
+                        self.focus_scope_order(&element.assigned_nodes, order);
+                    }
+                }
+            }
+        }
+    }
+
+    /// The focus fix-up rule (<https://html.spec.whatwg.org/#focus-fixup-rule>): when the
+    /// focussed element is no longer rendered (it or an ancestor in the flat tree has
+    /// `display: none`, or it isn't slotted any more) or has become a disabled form
+    /// control, the focus goes back to the document. Called after each style pass. Returns the element that lost the focus;
+    /// its `blur` and `focusout` are queued like those of any other focus change.
+    pub fn fix_up_focus(&mut self) -> Option<NodeId> {
+        let focussed = self.focus_node_id?;
+        if self.is_rendered(focussed) && !self.is_disabled(focussed) {
+            return None;
+        }
+        self.clear_focus();
+        Some(focussed)
+    }
+
+    /// Whether `node_id` is a disabled form control
+    /// (<https://html.spec.whatwg.org/#concept-fe-disabled>): one with a `disabled`
+    /// attribute, or inside a `<fieldset disabled>` (the fieldset's first `<legend>`
+    /// stays enabled).
+    fn is_disabled(&self, node_id: NodeId) -> bool {
+        let control = |node: &Node, names: &[LocalName]| {
+            node.element_data()
+                .is_some_and(|element| names.contains(&element.name.local))
+        };
+        let node = &self.nodes[node_id];
+        let controls = [
+            local_name!("button"),
+            local_name!("input"),
+            local_name!("select"),
+            local_name!("textarea"),
+            local_name!("fieldset"),
+        ];
+        if !control(node, &controls) {
+            return false;
+        }
+        if node.attr(local_name!("disabled")).is_some() {
+            return true;
+        }
+        let mut child = node_id;
+        while let Some(parent_id) = self.nodes[child].parent {
+            let parent = &self.nodes[parent_id];
+            if control(parent, &[local_name!("fieldset")])
+                && parent.attr(local_name!("disabled")).is_some()
+            {
+                let first_legend = parent
+                    .children
+                    .iter()
+                    .copied()
+                    .find(|id| control(&self.nodes[*id], &[local_name!("legend")]));
+                if first_legend != Some(child) {
+                    return true;
+                }
+            }
+            child = parent_id;
+        }
+        false
+    }
+
+    /// Whether `node_id` generates a box: it is in the flat tree of the document and
+    /// neither it nor a flat-tree ancestor has `display: none`.
+    pub(crate) fn is_rendered(&self, node_id: NodeId) -> bool {
+        let mut current = node_id;
+        loop {
+            let node = &self.nodes[current];
+            // (Stylo's own test: Taffy's conversion counts `display: contents`, which
+            // slots have, as none.)
+            let hidden = node
+                .primary_styles()
+                .is_some_and(|styles| styles.get_box().display.is_none());
+            if hidden {
+                return false;
+            }
+            match node.flat_parent() {
+                Some(parent) => current = parent,
+                None => return matches!(node.data, NodeData::Document(_)),
+            }
+        }
     }
 
     /// Clear the focussed node, queueing blur and focusout events for it
@@ -2226,6 +2609,7 @@ impl BaseDocument {
             }
             self.cancel_ime_composition(id, timestamp);
             self.commit_focused_input_change(id, timestamp);
+            self.clear_hosts_focus_state();
             self.focus_node_id = None;
             self.focused_input_committed_value = None;
             self.has_changes = true;
@@ -2276,20 +2660,130 @@ impl BaseDocument {
         }
     }
 
+    /// Whether `node_id` is a shadow host whose shadow root was attached with
+    /// `delegatesFocus`: focusing it focuses the first focusable element inside instead.
+    pub fn delegates_focus(&self, node_id: NodeId) -> bool {
+        self.has_shadow_roots()
+            && self.nodes[node_id]
+                .shadow_root()
+                .and_then(|root_id| self.nodes[root_id].shadow_root_data())
+                .is_some_and(|data| data.init.delegates_focus)
+    }
+
+    /// The "focus delegate" of shadow host `host_id`
+    /// (<https://html.spec.whatwg.org/#focus-delegate>): the first focusable element in
+    /// its shadow tree with an `autofocus` attribute, or else the first focusable one in
+    /// tree order, looking inside nested hosts that delegate focus too.
+    pub fn focus_delegate(&self, host_id: NodeId) -> Option<NodeId> {
+        let root_id = self.nodes[host_id].shadow_root()?;
+        // The autofocus delegate comes first: the first focusable element in the shadow
+        // tree with an `autofocus` attribute.
+        let mut stack: Vec<NodeId> = self.nodes[root_id].children.iter().rev().copied().collect();
+        while let Some(id) = stack.pop() {
+            let node = &self.nodes[id];
+            let autofocus = node
+                .element_data()
+                .is_some_and(|element| element.has_attr(local_name!("autofocus")));
+            if autofocus && node.is_focussable_by_script() {
+                return Some(id);
+            }
+            stack.extend(node.children.iter().rev().copied());
+        }
+        let mut stack: Vec<NodeId> = self.nodes[root_id].children.iter().rev().copied().collect();
+        while let Some(id) = stack.pop() {
+            let node = &self.nodes[id];
+            if self.delegates_focus(id) {
+                if let Some(delegate) = self.focus_delegate(id) {
+                    return Some(delegate);
+                }
+            } else if node.is_focussable_by_script() {
+                return Some(id);
+            }
+            stack.extend(node.children.iter().rev().copied());
+        }
+        None
+    }
+
+    /// Whether `node_id` is inside the shadow tree of `host_id`, at any depth.
+    fn is_in_shadow_tree_of(&self, node_id: NodeId, host_id: NodeId) -> bool {
+        let mut current = node_id;
+        while let Some(root_id) = self.nodes[current].containing_shadow_root() {
+            let Some(data) = self.nodes[root_id].shadow_root_data() else {
+                return false;
+            };
+            if data.host == host_id {
+                return true;
+            }
+            current = data.host;
+        }
+        false
+    }
+
+    /// Set `:focus` on the shadow hosts whose shadow trees contain `node_id`, the newly
+    /// focussed node: a host matches `:focus` while the focussed element is inside its
+    /// shadow tree (<https://html.spec.whatwg.org/#selector-focus>).
+    fn set_hosts_focus_state(&mut self, node_id: NodeId) {
+        if !self.has_shadow_roots() {
+            return;
+        }
+        let mut current = node_id;
+        while let Some(root_id) = self.nodes[current].containing_shadow_root() {
+            let Some(host_id) = self.nodes[root_id].shadow_root_data().map(|data| data.host) else {
+                return;
+            };
+            self.snapshot_node_and(host_id, ElementState::FOCUS, |node| {
+                if let Some(data) = node.element_data_mut() {
+                    data.element_state.insert(ElementState::FOCUS);
+                }
+                node.mark_ancestors_dirty();
+            });
+            self.focus_hosts.push(host_id);
+            current = host_id;
+        }
+    }
+
+    /// Undo [`Self::set_hosts_focus_state`]: the focus left those hosts' shadow trees.
+    /// The hosts are remembered rather than found again, because the focussed node may
+    /// already be cut from its tree when it loses the focus by being removed.
+    fn clear_hosts_focus_state(&mut self) {
+        for host_id in std::mem::take(&mut self.focus_hosts) {
+            if !self.nodes.contains_key(host_id) {
+                continue;
+            }
+            self.snapshot_node_and(host_id, ElementState::FOCUS, |node| {
+                if let Some(data) = node.element_data_mut() {
+                    data.element_state.remove(ElementState::FOCUS);
+                }
+                node.mark_ancestors_dirty();
+            });
+        }
+    }
+
     pub fn set_mousedown_node_id(&mut self, node_id: Option<NodeId>) {
         self.mousedown_node_id = node_id.and_then(|id| self.nearest_non_anonymous_ancestor(id));
     }
 
-    /// Focus the given node, returning whether the focus changed. Queues blur and focusout
+    /// Focus `focus_node_id` (its nearest element, for an anonymous box), returning whether
+    /// the focus changed. A shadow host that delegates focus passes it on to its focus
+    /// delegate, unless focus is already inside its shadow tree. Queues blur and focusout
     /// events for the previously focussed node and focus and focusin events for the new one.
     pub fn set_focus_to(&mut self, focus_node_id: NodeId) -> bool {
         self.set_focus_to_at(focus_node_id, self.frame_time())
     }
 
     pub(crate) fn set_focus_to_at(&mut self, focus_node_id: NodeId, timestamp: Timestamp) -> bool {
-        let Some(focus_node_id) = self.nearest_non_anonymous_ancestor(focus_node_id) else {
+        let Some(mut focus_node_id) = self.nearest_non_anonymous_ancestor(focus_node_id) else {
             return false;
         };
+        if self.delegates_focus(focus_node_id) {
+            let inside = self
+                .focus_node_id
+                .is_some_and(|current| self.is_in_shadow_tree_of(current, focus_node_id));
+            match self.focus_delegate(focus_node_id) {
+                Some(delegate) if !inside => focus_node_id = delegate,
+                _ => return false,
+            }
+        }
         if Some(focus_node_id) == self.focus_node_id {
             return false;
         }
@@ -2309,6 +2803,7 @@ impl BaseDocument {
             self.snapshot_node_and(id, ElementState::FOCUS | ElementState::FOCUSRING, |node| {
                 node.blur(shell_provider.clone())
             });
+            self.clear_hosts_focus_state();
         }
 
         // Focus the new node
@@ -2317,6 +2812,7 @@ impl BaseDocument {
             ElementState::FOCUS | ElementState::FOCUSRING,
             |node| node.focus(shell_provider),
         );
+        self.set_hosts_focus_state(focus_node_id);
 
         // Update :focus-within on the ancestor chains (shared prefix stays)
         let old_node_path = self.maybe_node_element_ancestors(self.focus_node_id);
@@ -2391,11 +2887,17 @@ impl BaseDocument {
                 if el.has_attr(local_name!("disabled")) {
                     return;
                 }
-                if el.is_focussable || el.attr_parsed::<i32>(local_name!("tabindex")).is_some() {
+                // A shadow host that delegates focus takes the press for its focus delegate
+                // (`set_focus_to_at` passes it on).
+                if el.is_focussable
+                    || el.attr_parsed::<i32>(local_name!("tabindex")).is_some()
+                    || self.delegates_focus(node_id)
+                {
                     break Some(node_id);
                 }
             }
-            maybe_node_id = node.parent;
+            // The flat tree: out of a shadow tree to its host, from a slotted node to its slot.
+            maybe_node_id = node.flat_parent();
         };
 
         if let Some(node_id) = focus_target {
@@ -2973,6 +3475,7 @@ impl BaseDocument {
                 self.frame_time,
             );
         }
+        self.invalidate_shadow_styles();
 
         // Text is shaped at a specific scale factor, so cached inline layouts
         // must be invalidated when the scale changes, as must every node's
@@ -3217,6 +3720,10 @@ impl BaseDocument {
     /// their `offsetParent` is resolved from the containing inline root.
     pub fn offset_rect(&self, node_id: NodeId) -> Option<BoundingRect> {
         let node = self.get_node(node_id)?;
+        // Documents and shadow roots have no box of their own.
+        if node.is_shadow_root() {
+            return None;
+        }
 
         // Nodes with their own layout box: use it directly
         let Some(rects) = self.inline_fragment_rects(node_id) else {
